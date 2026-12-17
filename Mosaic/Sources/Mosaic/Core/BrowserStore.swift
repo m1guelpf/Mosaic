@@ -10,6 +10,25 @@ enum TabCloseOutcome: Equatable, Sendable {
 	case closed(tabID: UUID, nextActiveTabID: UUID?)
 }
 
+enum PinnedSidebarItem: Equatable, Hashable, Sendable, Identifiable {
+	case folder(Folder)
+	case tab(TabRecord)
+
+	var id: UUID {
+		switch self {
+			case let .folder(folder): folder.id
+			case let .tab(tab): tab.id
+		}
+	}
+
+	var sortOrder: Int {
+		switch self {
+			case let .folder(folder): folder.sortOrder
+			case let .tab(tab): tab.sortOrder
+		}
+	}
+}
+
 @MainActor
 @Observable
 final class BrowserStore {
@@ -170,22 +189,8 @@ final class BrowserStore {
 		for space in adjustedSpaces {
 			spaces[id: space.id] = space
 		}
-		if !newFolders.isEmpty {
-			var nextFolders = folders
-			for folder in newFolders {
-				nextFolders[id: folder.id] = folder
-			}
-			nextFolders.sort { $0.sortOrder < $1.sortOrder }
-			folders = nextFolders
-		}
-		if !newTabs.isEmpty {
-			var nextTabs = tabs
-			for tab in newTabs {
-				nextTabs[id: tab.id] = tab
-			}
-			nextTabs.sort { $0.sortOrder < $1.sortOrder }
-			tabs = nextTabs
-		}
+		Self.mergeSorted(newFolders, into: &folders, sortOrder: \.sortOrder)
+		Self.mergeSorted(newTabs, into: &tabs, sortOrder: \.sortOrder)
 		if let selectingSpaceID, spaces[id: selectingSpaceID] != nil {
 			selectSpace(selectingSpaceID)
 		}
@@ -344,6 +349,28 @@ final class BrowserStore {
 		currentTabIndex().pinnedBySpaceAndFolder[SpaceFolderKey(spaceID: spaceID, folderID: folderID)] ?? []
 	}
 
+	func pinnedItems(in spaceID: Space.ID, folderID: Folder.ID? = nil) -> [PinnedSidebarItem] {
+		let folderList = folderID.map(childFolders(of:)) ?? rootFolders(in: spaceID)
+		let tabList = pinnedTabs(in: spaceID, folderID: folderID)
+		return (folderList.map(PinnedSidebarItem.folder) + tabList.map(PinnedSidebarItem.tab))
+			.sorted { $0.sortOrder < $1.sortOrder }
+	}
+
+	func folderAncestors(of startID: Folder.ID?) -> [Folder.ID] {
+		var result: [Folder.ID] = [], seen: Set<Folder.ID> = [], cursor = startID
+		while let id = cursor, seen.insert(id).inserted {
+			result.append(id); cursor = folders[id: id]?.parentFolderID
+		}
+		return result
+	}
+
+	func canMoveFolder(_ folderID: Folder.ID, toParent parentFolderID: Folder.ID?, in spaceID: Space.ID) -> Bool {
+		guard !isPrivate, folders[id: folderID]?.spaceID == spaceID else { return false }
+		guard let parentFolderID else { return true }
+		return folders[id: parentFolderID]?.spaceID == spaceID
+			&& !folderAncestors(of: parentFolderID).contains(folderID)
+	}
+
 	func todayTabs(in spaceID: Space.ID) -> [TabRecord] {
 		currentTabIndex().todayBySpace[spaceID] ?? []
 	}
@@ -354,12 +381,18 @@ final class BrowserStore {
 
 	func orderedNavigableTabs(in spaceID: Space.ID) -> [TabRecord] {
 		guard let space = spaces[id: spaceID] else { return [] }
-		var result = favorites(for: space.profileID) + pinnedTabs(in: spaceID, folderID: nil)
-		func appendFolder(_ folder: Folder) {
-			result.append(contentsOf: pinnedTabs(in: spaceID, folderID: folder.id))
-			childFolders(of: folder.id).forEach(appendFolder)
+		var result = favorites(for: space.profileID)
+		func appendPinned(in folderID: Folder.ID?) {
+			for item in pinnedItems(in: spaceID, folderID: folderID) {
+				switch item {
+					case let .tab(tab):
+						result.append(tab)
+					case let .folder(folder):
+						appendPinned(in: folder.id)
+				}
+			}
 		}
-		rootFolders(in: spaceID).forEach(appendFolder)
+		appendPinned(in: nil)
 		return result + todayTabs(in: spaceID)
 	}
 
@@ -638,33 +671,43 @@ final class BrowserStore {
 		var folder = original
 		mutate(&folder)
 		guard folder != original else { return }
-		folders[id: id] = folder
-		writeDB { try Folder.upsert { folder }.execute($0) }
+		saveRecords(folders: [folder])
 	}
 
 	private func persistedSpaceActiveTabs(_ updates: [(Space.ID, UUID?)]) -> [(Space.ID, UUID?)] {
 		updates.filter { $0.1.flatMap { tabs[id: $0]?.kind != .agent } ?? true }
 	}
 
-	func saveTabs(_ updated: [TabRecord], spaceActiveTabs: [(Space.ID, UUID?)] = []) {
-		if !updated.isEmpty {
-			var nextTabs = tabs
-			var needsSort = false
-			for item in updated {
-				if let existing = nextTabs[id: item.id] {
-					if existing.sortOrder != item.sortOrder {
-						needsSort = true
-					}
-				} else if let last = nextTabs.last, item.sortOrder < last.sortOrder {
-					needsSort = true
-				}
-				nextTabs[id: item.id] = item
+	static func mergeSorted<T: Identifiable>(
+		_ updated: [T], into target: inout IdentifiedArrayOf<T>, sortOrder: (T) -> Int
+	) {
+		guard !updated.isEmpty else { return }
+		var next = target
+		var needsSort = false
+		for item in updated {
+			if let existing = next[id: item.id] {
+				if sortOrder(existing) != sortOrder(item) { needsSort = true }
+			} else if let last = next.last, sortOrder(item) < sortOrder(last) {
+				needsSort = true
 			}
-			if needsSort {
-				nextTabs.sort { $0.sortOrder < $1.sortOrder }
-			}
-			tabs = nextTabs
+			next[id: item.id] = item
 		}
+		if needsSort { next.sort { sortOrder($0) < sortOrder($1) } }
+		target = next
+	}
+
+	func saveTabs(_ updated: [TabRecord], spaceActiveTabs: [(Space.ID, UUID?)] = []) {
+		saveRecords(tabs: updated, spaceActiveTabs: spaceActiveTabs)
+	}
+
+	func saveRecords(
+		folders updatedFolders: [Folder] = [],
+		tabs updatedTabs: [TabRecord] = [],
+		spaceActiveTabs: [(Space.ID, UUID?)] = [],
+		beforeUpsert: ((Database) throws -> Void)? = nil
+	) {
+		Self.mergeSorted(updatedFolders, into: &folders, sortOrder: \.sortOrder)
+		Self.mergeSorted(updatedTabs, into: &tabs, sortOrder: \.sortOrder)
 		let changedSpaces = spaceActiveTabs.filter { spaces[id: $0.0]?.activeTabID != $0.1 }
 		if !changedSpaces.isEmpty {
 			var nextSpaces = spaces
@@ -673,10 +716,14 @@ final class BrowserStore {
 			}
 			spaces = nextSpaces
 		}
-		let persistedTabs = updated.filter { $0.kind != .agent }
+		let persistedTabs = updatedTabs.filter { $0.kind != .agent }
 		let persistedSpaces = persistedSpaceActiveTabs(changedSpaces)
-		guard !persistedTabs.isEmpty || !persistedSpaces.isEmpty else { return }
+		guard beforeUpsert != nil || !updatedFolders.isEmpty || !persistedTabs.isEmpty || !persistedSpaces.isEmpty else { return }
 		writeDB { db in
+			try beforeUpsert?(db)
+			if !updatedFolders.isEmpty {
+				try Folder.upsert { updatedFolders }.execute(db)
+			}
 			if !persistedTabs.isEmpty {
 				try TabRecord.upsert { persistedTabs }.execute(db)
 			}

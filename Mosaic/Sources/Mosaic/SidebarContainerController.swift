@@ -127,7 +127,7 @@ final class SidebarContainerController: NSObject {
 	}
 
 	private var trafficLightButtons: [NSButton] {
-		[NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap { window?.standardWindowButton($0) }
+		window?.trafficLightButtons ?? []
 	}
 
 	init(isPrivate: Bool) {

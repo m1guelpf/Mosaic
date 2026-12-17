@@ -20,7 +20,7 @@ final class SidebarDownloadsTrayView: NSView {
 
 	private let anchorContainer = ClickableView()
 	private let anchorGlyph = NSImageView()
-	private let scrimLayer = CAGradientLayer()
+	private let scrimView = SidebarFadeScrimView(fadeHeight: fadeHeight)
 	private let hoverContainer = ClickableView()
 	let rowsStack = NSStackView.make(.vertical, spacing: 4, alignment: .leading)
 	private let emptyLabel = NSTextField(labelWithString: "No recent downloads")
@@ -72,10 +72,9 @@ final class SidebarDownloadsTrayView: NSView {
 		anchorGlyph.snp.makeConstraints { $0.center.equalToSuperview() }
 		anchorContainer.snp.makeConstraints { $0.size.equalTo(32) }
 
-		scrimLayer.startPoint = CGPoint(x: 0.5, y: 1)
-		scrimLayer.endPoint = CGPoint(x: 0.5, y: 0)
-		scrimLayer.opacity = 0
-		layer?.insertSublayer(scrimLayer, at: 0)
+		scrimView.layer?.opacity = 0
+		addSubview(scrimView)
+		scrimView.pinEdges(to: self)
 
 		hoverContainer.wantsLayer = true
 		hoverContainer.onHoverChanged = { [weak self] inside in
@@ -89,22 +88,11 @@ final class SidebarDownloadsTrayView: NSView {
 		emptyLabel.wantsLayer = true
 		emptyLabel.alignment = .center
 		emptyLabel.configureLabel(size: 12, color: palette.secondaryText)
-		updateScrimColors()
 	}
 
 	@available(*, unavailable)
 	required init?(coder _: NSCoder) {
 		fatalError("init(coder:) is unavailable")
-	}
-
-	override func layout() {
-		super.layout()
-		CATransaction.withoutAnimation {
-			scrimLayer.frame = bounds
-			guard bounds.height > 0 else { return }
-			let fadeEnd = min(1, Double(Self.fadeHeight / bounds.height))
-			scrimLayer.locations = [0, NSNumber(value: fadeEnd * 0.58), NSNumber(value: fadeEnd), 1]
-		}
 	}
 
 	override func hitTest(_ point: NSPoint) -> NSView? {
@@ -116,7 +104,7 @@ final class SidebarDownloadsTrayView: NSView {
 		self.palette = palette
 		anchorGlyph.contentTintColor = palette.secondaryText
 		anchorContainer.layer?.backgroundColor = (isVisible ? palette.hoverFill : .clear).cgColor
-		updateScrimColors()
+		scrimView.applyPalette(palette)
 		emptyLabel.textColor = palette.secondaryText
 		for case let row as DownloadTrayRowView in rowsStack.arrangedSubviews {
 			row.applyPalette(palette)
@@ -256,7 +244,7 @@ final class SidebarDownloadsTrayView: NSView {
 		let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 		guard animated else {
 			CATransaction.withoutAnimation {
-				scrimLayer.removeAllAnimations(); scrimLayer.opacity = visible ? 1 : 0
+				scrimView.layer?.removeAllAnimations(); scrimView.layer?.opacity = visible ? 1 : 0
 				resetRowLayers(views)
 			}
 			isHidden = !visible
@@ -270,7 +258,7 @@ final class SidebarDownloadsTrayView: NSView {
 			CATransaction.withoutAnimation { self.resetRowLayers(self.rowsStack.arrangedSubviews) }
 		}
 		CATransaction.animate({
-			scrimLayer.animate(
+			scrimView.layer?.animate(
 				"opacity", from: midAnimation ? nil : Float(visible ? 0 : 1), to: Float(visible ? 1 : 0),
 				duration: visible ? (reduceMotion ? 0.14 : 0.22) : 0.12,
 				timing: visible ? .mosaicEaseOut : fadeCurve, key: "tray.opacity"
@@ -362,13 +350,6 @@ final class SidebarDownloadsTrayView: NSView {
 			view.layer?.removeAllAnimations()
 			view.layer?.opacity = 1
 			view.layer?.transform = CATransform3DIdentity
-		}
-	}
-
-	private func updateScrimColors() {
-		let tint = palette.tint
-		CATransaction.withoutAnimation {
-			scrimLayer.colors = [tint.withAlphaComponent(0).cgColor, tint.withAlphaComponent(0.84).cgColor, tint.cgColor, tint.cgColor]
 		}
 	}
 

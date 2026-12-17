@@ -444,10 +444,14 @@ final class PageOverlayView: NSView {
 		syncVisibility()
 	}
 
-	func applyPalette(_ palette: SpacePalette) {
+	func applyPalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
 		if model.palette != palette {
-			model.palette = palette
+			let shouldAnimate = animatedDuration > 0 && !errorHost.isHidden && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+			withAnimation(shouldAnimate ? .mosaicEaseOut(duration: animatedDuration) : nil) {
+				model.palette = palette
+			}
 		}
+		errorHost.appearance = palette.appearance
 	}
 
 	private func syncVisibility() {

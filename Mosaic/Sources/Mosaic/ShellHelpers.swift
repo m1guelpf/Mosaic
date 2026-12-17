@@ -161,6 +161,14 @@ extension CALayer {
 		add(anim, forKey: key)
 	}
 
+	func animateFadeTransition(duration: CFTimeInterval, timing: CAMediaTimingFunction = .mosaicEaseOut) {
+		let transition = CATransition()
+		transition.type = .fade
+		transition.duration = duration
+		transition.timingFunction = timing
+		add(transition, forKey: kCATransition)
+	}
+
 	func setSymbol(_ name: String, pointSize: CGFloat, weight: NSFont.Weight, color: NSColor, scale: CGFloat) {
 		let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight).applying(.init(paletteColors: [color]))
 		guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config) else { return }
@@ -171,6 +179,12 @@ extension CALayer {
 @MainActor
 extension CAMediaTimingFunction {
 	static let mosaicEaseOut = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+}
+
+extension Animation {
+	static func mosaicEaseOut(duration: Double) -> Animation {
+		.timingCurve(0.22, 1.0, 0.36, 1.0, duration: duration)
+	}
 }
 
 extension CASpringAnimation {
@@ -308,6 +322,15 @@ extension NSView {
 
 	var canAnimateMotion: Bool {
 		window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+	}
+
+	func snapshotImage() -> NSImage? {
+		guard bounds.width > 0, bounds.height > 0,
+		      let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
+		cacheDisplay(in: bounds, to: rep)
+		let image = NSImage(size: bounds.size)
+		image.addRepresentation(rep)
+		return image
 	}
 
 	@discardableResult

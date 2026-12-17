@@ -35,7 +35,7 @@ final class FavoritesGridView: NSView {
 	}
 
 	func setDragActive(_ active: Bool, palette: SpacePalette) {
-		guard allowsDragging || !active else { return }
+		guard allowsDragging || !active, isDragActive != active else { return }
 		isDragActive = active
 		lastPalette = palette
 		if !active {
@@ -176,13 +176,7 @@ private final class FavoriteTileButton: ClickableView, NSDraggingSource {
 				let pb = NSPasteboardItem()
 				pb.setString(self.tabID.uuidString, forType: mosaicTabDragPasteboardType)
 				let drag = NSDraggingItem(pasteboardWriter: pb)
-				let snapshot: NSImage? = self.bitmapImageRepForCachingDisplay(in: self.bounds).map { rep in
-					self.cacheDisplay(in: self.bounds, to: rep)
-					let img = NSImage(size: self.bounds.size)
-					img.addRepresentation(rep)
-					return img
-				}
-				drag.setDraggingFrame(self.bounds, contents: snapshot)
+				drag.setDraggingFrame(self.bounds, contents: self.snapshotImage())
 				self.beginDraggingSession(with: [drag], event: event, source: self)
 				return true
 			}

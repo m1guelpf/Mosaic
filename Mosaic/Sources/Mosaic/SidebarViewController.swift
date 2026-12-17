@@ -152,7 +152,7 @@ final class SidebarViewController: NSViewController {
 	let spaceIconPicker = EmojiPickerAnchorView()
 	private let addSpaceButton = HoverIconButton(cornerRadius: 8)
 	private(set) lazy var downloadsTray = SidebarDownloadsTrayView(downloadManager: downloadManager, includePrivate: store.isPrivate)
-	private let footerBackdrop = SidebarFooterBackdropView()
+	private let footerBackdrop = SidebarFadeScrimView(fadeHeight: 26, initiallyHidden: true)
 	private let agentPopover = SidebarAgentPopoverOverlay()
 	private var isUpdateHintInteracting = false
 	private var footerRestingHeight: CGFloat = 0
@@ -248,7 +248,7 @@ final class SidebarViewController: NSViewController {
 
 	var preventsHoverSidebarCollapse: Bool {
 		isCreatingSpace || isRenamingSpace || isPickingSpaceIcon || isMenuOpen || activePopover?.popover.isShown == true || agentPopover.isVisible
-			|| downloadsTray.isInteracting || isUpdateHintInteracting || activeTransition?.isDragging == true || activePage?.isDraggingTab == true || spaceBar.isDragging
+			|| downloadsTray.isInteracting || isUpdateHintInteracting || activeTransition?.isDragging == true || activePage?.isDraggingOutlineItem == true || spaceBar.isDragging
 	}
 
 	var peekIndicators: [UUID: ActivePeekIndicator] = [:] {
@@ -411,7 +411,7 @@ final class SidebarViewController: NSViewController {
 				page.updateSpaceHeaderAppearance()
 				needsReload = true
 			}
-			for fid in page.folderAncestors(of: tab.folderID) where store.folders[id: fid]?.isExpanded == false {
+			for fid in store.folderAncestors(of: tab.folderID) where store.folders[id: fid]?.isExpanded == false {
 				store.setFolderExpanded(fid, isExpanded: true)
 				needsReload = true
 			}
@@ -457,14 +457,12 @@ final class SidebarViewController: NSViewController {
 		let spaceID = space.id
 		let picker = SpaceThemePopoverView(store: store, spaceID: spaceID) { [weak self] theme in
 			guard let self else { return }
-			if spaceID == self.store.activeSpaceID {
-				let duration: CFTimeInterval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : SpaceThemeSwatches.blendDuration
-				self.host?.prepareAnimatedThemeTransition(duration: duration)
-			}
 			self.store.updateSpace(spaceID, theme: theme)
+			self.syncEffectivePalette(animatedDuration: self.canAnimateTransitions ? SpaceThemeSwatches.blendDuration : 0)
 		}
 		let targetAnchor = anchor ?? activePage?.spaceHeaderRow ?? view
-		activePopover = (NSPopover.showSwiftUI(picker, of: targetAnchor, preferredEdge: preferredEdge, delegate: self), .other)
+		let anchorRect = view.convert(targetAnchor.bounds, from: targetAnchor)
+		activePopover = (NSPopover.showSwiftUI(picker, relativeTo: anchorRect, of: view, preferredEdge: preferredEdge, delegate: self), .other)
 	}
 
 	// MARK: - In-Sidebar New Space Experience
@@ -491,10 +489,9 @@ final class SidebarViewController: NSViewController {
 			initialProfileID: current.profileID,
 			initialTheme: initialTheme
 		)
-		draft.onSelectTheme = { [weak self] next in
+		draft.onSelectTheme = { [weak self] _ in
 			guard let self, self.isCreatingSpace else { return }
-			self.newSpaceHost?.appearance = SpacePalette(theme: next).appearance
-			self.host?.prepareAnimatedThemeTransition(duration: self.canAnimateTransitions ? SpaceThemeSwatches.blendDuration : 0)
+			self.syncEffectivePalette(animatedDuration: self.canAnimateTransitions ? SpaceThemeSwatches.blendDuration : 0)
 		}
 		draft.onCancel = { [weak self] in self?.cancelNewSpace() }
 		draft.onCreate = { [weak self] in self?.commitNewSpace() }
@@ -507,10 +504,8 @@ final class SidebarViewController: NSViewController {
 		hostView.safeAreaRegions = []
 		hostView.translatesAutoresizingMaskIntoConstraints = true
 		hostView.autoresizingMask = [.width, .height]
-		hostView.appearance = draft.palette.appearance
 
 		let canAnimate = canAnimateTransitions && newSpaceClipView.bounds.width > 1
-		host?.prepareAnimatedThemeTransition(duration: canAnimate ? 0.32 : 0)
 		newSpaceHost = hostView
 		draftState.draft = draft
 
@@ -525,6 +520,7 @@ final class SidebarViewController: NSViewController {
 		NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
 
 		slideNewSpace(entering: true, pageView: hostView, spacePage: activePage, direction: -1, animated: canAnimate)
+		syncEffectivePalette(animatedDuration: canAnimate ? 0.32 : 0)
 	}
 
 	func cancelNewSpace(to targetSpaceID: UUID? = nil, animated: Bool = true) {
@@ -538,7 +534,6 @@ final class SidebarViewController: NSViewController {
 		let direction = draft.slideDirection(to: targetSpace?.id, in: store.spaces)
 		let canAnimate = animated && canAnimateTransitions && newSpaceClipView.bounds.width > 1
 
-		host?.prepareAnimatedThemeTransition(duration: canAnimate ? 0.32 : 0)
 		newSpaceHost = nil
 		draftState.draft = nil
 		if let targetSpace, targetSpace.id != store.activeSpaceID {
@@ -556,6 +551,7 @@ final class SidebarViewController: NSViewController {
 		updateBottomBarDivider(animated: canAnimate)
 
 		slideNewSpace(entering: false, pageView: hostView, spacePage: incoming, direction: direction, animated: canAnimate)
+		syncEffectivePalette(animatedDuration: canAnimate ? 0.32 : 0)
 	}
 
 	private func commitNewSpace() {
@@ -830,8 +826,8 @@ final class SidebarViewController: NSViewController {
 	}
 
 	private func commitSpaceSelection(_ spaceID: UUID, themeDuration: CFTimeInterval, in transition: SpaceTransition) {
-		host?.prepareAnimatedThemeTransition(duration: themeDuration)
 		store.selectSpace(spaceID)
+		syncEffectivePalette(animatedDuration: themeDuration)
 		if transition.splitFavorites, store.spaces[id: spaceID]?.profileID == transition.currentSpace.profileID {
 			transition.outgoing.reloadFavorites(selectionOverride: .live)
 		}
@@ -1021,8 +1017,31 @@ final class SidebarViewController: NSViewController {
 		]
 	}
 
-	private func applyChromePalette(_ palette: SpacePalette) {
+	private func syncEffectivePalette(animatedDuration: CFTimeInterval = 0) {
+		let palette = effectivePalette
+		guard currentPalette != palette else { return }
+		applyChromePalette(palette, animatedDuration: animatedDuration)
+		if let page = activePage, !page.isTransitioning, !page.isHidden, let space = store.activeSpace {
+			if animatedDuration > 0 {
+				page.layer?.animateFadeTransition(duration: animatedDuration)
+			}
+			page.refreshIfNeeded(for: space)
+		}
+		host?.applyThemePalette(palette, animatedDuration: animatedDuration)
+	}
+
+	private func applyChromePalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
 		currentPalette = palette
+		if animatedDuration > 0 {
+			let fadeViews: [NSView] = [
+				sidebarToggleButton, navStack, addressContainer,
+				downloadsTray.anchorView, downloadsTray, bottomBarDivider, spaceBar, addSpaceButton,
+			]
+			for view in fadeViews where !view.isHidden {
+				view.wantsLayer = true
+				view.layer?.animateFadeTransition(duration: animatedDuration)
+			}
+		}
 		let toolbarTint = palette.primaryText.withAlphaComponent(0.78)
 		for btn in [sidebarToggleButton, backButton, forwardButton, reloadButton, moreButton] {
 			btn.contentTintColor = toolbarTint
@@ -1032,9 +1051,11 @@ final class SidebarViewController: NSViewController {
 		addSpaceButton.hoverFill = palette.hoverFill
 		downloadsTray.applyPalette(palette)
 		bottomBarDivider.layer?.backgroundColor = palette.hairline.cgColor
-		footerBackdrop.applyPalette(palette)
+		footerBackdrop.applyPalette(palette, animatedDuration: animatedDuration)
+		spaceCarouselClipView.appearance = palette.appearance
+		newSpaceClipView.appearance = palette.appearance
+		agentPopover.appearance = palette.appearance
 		footerHost.appearance = palette.appearance
-		newSpaceHost?.appearance = palette.appearance
 		addressBarLabel.applyPalette(palette)
 		for btn in [copyURLButton, siteControlsButton] {
 			btn.contentTintColor = toolbarTint
@@ -1045,12 +1066,7 @@ final class SidebarViewController: NSViewController {
 	}
 
 	private func startObserving() {
-		observe { [weak self] in
-			guard let self else { return }
-			let palette = self.effectivePalette
-			guard self.currentPalette != palette else { return }
-			self.applyChromePalette(palette)
-		}
+		observe { [weak self] in self?.syncEffectivePalette() }
 		observe { [weak self] in
 			guard let self, let space = self.store.activeSpace else { return }
 			let key = SpaceChromeKey(space: space)
@@ -1319,7 +1335,7 @@ final class SidebarViewController: NSViewController {
 		}
 		footerBackdrop.snp.makeConstraints {
 			$0.leading.trailing.equalToSuperview()
-			$0.top.equalTo(footerHost.snp.top).offset(-SidebarFooterBackdropView.fadeHeight)
+			$0.top.equalTo(footerHost.snp.top).offset(-footerBackdrop.fadeHeight)
 			$0.bottom.equalTo(bottomBarDivider.snp.bottom)
 		}
 		footerHost.snp.makeConstraints {

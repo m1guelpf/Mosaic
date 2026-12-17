@@ -115,7 +115,6 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	private var dismissingPeeks: [PeekOverlayController] = []
 	private var previewItemURL: URL?
 	private var previewSourceScreenRect: NSRect = .zero
-	private var nextThemeAnimationDuration: CFTimeInterval = 0
 	private var displayedTabID: UUID?
 	private var appliedThemePalette: SpacePalette?
 	private var lastAnimatedDownloadID: Int?
@@ -381,17 +380,6 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 	private func startObserving() {
 		observationTokens = [
-			observe { [weak self] in
-				guard let self else { return }
-				let palette = self.sidebarController.effectivePalette
-				guard self.appliedThemePalette != palette else {
-					self.nextThemeAnimationDuration = 0
-					return
-				}
-				let duration = self.nextThemeAnimationDuration
-				self.nextThemeAnimationDuration = 0
-				self.applyThemePalette(palette, animatedDuration: duration)
-			},
 			observe { [weak self] in self?.syncDisplayedTab(self?.store.activeTabID) },
 			observe { [weak self] in
 				guard let self, let event = self.downloadManager.lastStartedEvent, event.id != self.lastAnimatedDownloadID else { return }
@@ -911,23 +899,18 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		CATransaction.withoutAnimation { sidebarLayout.sidebarBackground.layer?.borderColor = p.hairline.cgColor }
 	}
 
-	private func applyThemePalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
+	func applyThemePalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
 		guard appliedThemePalette != palette else { return }
 		appliedThemePalette = palette
 		loadingIndicator.applyPalette(palette)
 		applyWindowTheme(palette, extraBackgrounds: activeSidebarBackgrounds, animatedDuration: animatedDuration)
 	}
 
-	func prepareAnimatedThemeTransition(duration: CFTimeInterval) {
-		nextThemeAnimationDuration = duration
-	}
-
 	func previewSpaceTheme(from source: SpacePalette, to target: SpacePalette, fraction: CGFloat) {
 		appliedThemePalette = nil
 		applyWindowTheme(
 			source.blended(toward: target, fraction: fraction),
-			extraBackgrounds: activeSidebarBackgrounds,
-			applyAppearance: false
+			extraBackgrounds: activeSidebarBackgrounds
 		)
 	}
 

@@ -90,8 +90,8 @@ struct NewSpacePageView: View {
 
 			SpaceThemeSwatches(selection: draft.theme) { next in
 				guard draft.theme != next else { return }
-				draft.onSelectTheme?(next)
 				draft.theme = next
+				draft.onSelectTheme?(next)
 			}
 			.padding(.top, 12)
 			.padding(.horizontal, 4)
@@ -127,6 +127,7 @@ struct NewSpacePageView: View {
 		}
 		.frame(maxWidth: .infinity, maxHeight: .infinity)
 		.environment(\.colorScheme, palette.isDark ? .dark : .light)
+		.animation(reduceMotion ? nil : .mosaicEaseOut(duration: SpaceThemeSwatches.blendDuration), value: draft.theme)
 	}
 }
 

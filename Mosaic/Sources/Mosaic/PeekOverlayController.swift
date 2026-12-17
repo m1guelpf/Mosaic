@@ -108,7 +108,9 @@ final class PeekOverlayController: NSViewController {
 		}
 		backdropView.onAppearanceChanged = { [weak self] in
 			guard let self else { return }
-			CATransaction.withoutAnimation { self.cardView.layer?.backgroundColor = self.cardBackdropColor.cgColor }
+			CATransaction.withoutAnimation {
+				self.cardView.layer?.backgroundColor = self.cardBackdropCGColor
+			}
 		}
 		view = backdropView
 	}
@@ -382,7 +384,7 @@ final class PeekOverlayController: NSViewController {
 		let token = morphToken
 		let morph = PeekMorphLayer(
 			containerBounds: backdropLayer.bounds, sourceSize: sourceRectInContainer.size, webSize: webSize,
-			backdropColor: cardBackdropColor, sourceSnapshot: sourceSnapshot, webSnapshot: webSnapshot,
+			backdropColor: cardBackdropCGColor, sourceSnapshot: sourceSnapshot, webSnapshot: webSnapshot,
 			scale: view.window?.backingScaleFactor ?? 2
 		)
 		if let sibling {
@@ -443,10 +445,13 @@ final class PeekOverlayController: NSViewController {
 		}
 	}
 
-	private var cardBackdropColor: NSColor {
-		let isDark = (isViewLoaded && view.window != nil ? view.effectiveAppearance : nil)
-			.map { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua } ?? palette.isDark
-		return isDark ? NSColor(white: 0.08, alpha: 1) : .windowBackgroundColor
+	private var cardBackdropCGColor: CGColor {
+		let appearance = (isViewLoaded && view.window != nil) ? view.effectiveAppearance : NSApplication.shared.effectiveAppearance
+		var resolved = NSColor(white: 0.08, alpha: 1).cgColor
+		appearance.performAsCurrentDrawingAppearance {
+			resolved = (appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 0.08, alpha: 1) : .windowBackgroundColor).cgColor
+		}
+		return resolved
 	}
 
 	private func resolvedSourceRect(_ rect: CGRect?, originScreenPoint: NSPoint?, in container: NSView) -> CGRect {
@@ -500,7 +505,8 @@ final class PeekOverlayController: NSViewController {
 	}
 
 	private func setupCard() {
-		cardView.styleRounded(radius: Self.targetCornerRadius, fill: cardBackdropColor, clips: true)
+		cardView.styleRounded(radius: Self.targetCornerRadius, clips: true)
+		cardView.layer?.backgroundColor = cardBackdropCGColor
 		webView.alphaValue = 0
 		cardView.mountWebViewport(webView, findBar: findBar, pageOverlay: pageOverlay)
 		pageOverlay.applyPalette(palette)
@@ -600,7 +606,7 @@ private struct PeekMorphLayer {
 		clip.presentation().map { CGRect(x: $0.position.x - $0.bounds.width / 2, y: $0.position.y - $0.bounds.height / 2, width: $0.bounds.width, height: $0.bounds.height) }
 	}
 
-	init(containerBounds: CGRect, sourceSize: CGSize, webSize: CGSize, backdropColor: NSColor, sourceSnapshot: NSImage?, webSnapshot: NSImage?, scale: CGFloat) {
+	init(containerBounds: CGRect, sourceSize: CGSize, webSize: CGSize, backdropColor: CGColor, sourceSnapshot: NSImage?, webSnapshot: NSImage?, scale: CGFloat) {
 		host.frame = containerBounds
 		host.shadowColor = NSColor.black.withAlphaComponent(0.48).cgColor
 		host.shadowOpacity = 1
@@ -608,7 +614,7 @@ private struct PeekMorphLayer {
 		host.shadowOffset = CGSize(width: 0, height: -10)
 		clip.masksToBounds = true
 		clip.cornerCurve = .continuous
-		clip.backgroundColor = backdropColor.cgColor
+		clip.backgroundColor = backdropColor
 		host.addSublayer(clip)
 		webLayer = Self.makeContentLayer(image: webSnapshot, size: webSize, scale: scale, into: clip)
 		snapLayer = Self.makeContentLayer(image: sourceSnapshot, size: sourceSize, scale: scale, into: clip)

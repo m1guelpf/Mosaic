@@ -34,7 +34,7 @@ struct SpaceThemeSwatches: View {
 		let rowHeight = max(arrowSize, ceil(circleSize * 1.14) + 4)
 		let fade = min(0.12, edgeFade / max(1, viewportWidth))
 		let pages = SpaceTheme.presetPages
-		let ringAnim: Animation? = reduceMotion ? nil : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: Self.blendDuration)
+		let ringAnim: Animation? = reduceMotion ? nil : .mosaicEaseOut(duration: Self.blendDuration)
 		let scrollAnim: Animation? = reduceMotion ? nil : .timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.40)
 
 		let row = HStack(spacing: arrowGap) {

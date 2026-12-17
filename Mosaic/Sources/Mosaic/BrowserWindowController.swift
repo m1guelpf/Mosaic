@@ -164,7 +164,7 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
 	func applyWindowTheme(
 		_ palette: SpacePalette, extraBackgrounds: [SpaceTintBackgroundView] = [],
-		animatedDuration: CFTimeInterval = 0, applyAppearance: Bool = true
+		animatedDuration: CFTimeInterval = 0
 	) {
 		for bg in [backgroundView] + extraBackgrounds {
 			bg.applyTheme(palette, animatedDuration: animatedDuration)
@@ -179,10 +179,9 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 		if activeTargetWebView == nil {
 			viewportView.setBackgroundColor(palette.emptyViewportFill.cgColor, animatedDuration: animatedDuration)
 		}
-		pageOverlay.applyPalette(palette)
-		if applyAppearance {
-			palette.applyAppearance(to: window)
-		}
+		pageOverlay.applyPalette(palette, animatedDuration: animatedDuration)
+		let appearance = palette.appearance
+		window?.trafficLightButtons.forEach { $0.appearance = appearance }
 	}
 
 	func clearSiteData(_ scope: SiteDataScope, in webView: MosaicWebView?) {

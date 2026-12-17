@@ -237,18 +237,16 @@ extension NSWindow {
 		}
 		return window
 	}
+
+	var trafficLightButtons: [NSButton] {
+		[NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap(standardWindowButton)
+	}
 }
 
 extension NSColor {
 	convenience init(mosaicHex: String) {
 		let rgb = SpaceTheme.parseHexRGB(mosaicHex) ?? (r: 0, g: 0, b: 0)
 		self.init(srgbRed: CGFloat(rgb.r), green: CGFloat(rgb.g), blue: CGFloat(rgb.b), alpha: 1.0)
-	}
-
-	var isDarkTint: Bool {
-		let srgb = colorSpace == .sRGB ? self : usingColorSpace(.sRGB)
-		guard let srgb else { return true }
-		return SpaceTheme.isDarkRGB(r: srgb.redComponent, g: srgb.greenComponent, b: srgb.blueComponent)
 	}
 
 	static func color(alpha: CGFloat, dark: Bool) -> NSColor {
@@ -277,19 +275,8 @@ struct SpacePalette: Equatable {
 	let pillHoverFill: NSColor
 	let emptyViewportFill: NSColor
 
-	var appearanceName: NSAppearance.Name {
-		isDark ? .darkAqua : .aqua
-	}
-
 	var appearance: NSAppearance? {
-		NSAppearance(named: appearanceName)
-	}
-
-	@MainActor
-	func applyAppearance(to window: NSWindow?) {
-		if window?.appearance?.name != appearanceName {
-			window?.appearance = appearance
-		}
+		NSAppearance(named: isDark ? .darkAqua : .aqua)
 	}
 
 	init(
@@ -303,44 +290,35 @@ struct SpacePalette: Equatable {
 		let accentSRGB = accent.usingColorSpace(.sRGB) ?? accent
 		let stops: [NSColor]
 		if rawStops.count >= 2 {
-			let sampled = SpaceTheme.sampledRGBStops(rawStops.map { $0.usingColorSpace(.sRGB) ?? $0 })
-			stops = sampled.count == 2
-				? [sampled[0], sampled[0].mixedSRGB(withFraction: 0.5, of: sampled[1]), sampled[1]]
-				: sampled
+			let srgb = rawStops.map { $0.usingColorSpace(.sRGB) ?? $0 }
+			stops = srgb.count == 2
+				? [srgb[0], srgb[0].mixedSRGB(withFraction: 0.5, of: srgb[1]), srgb[1]]
+				: [srgb[0], srgb[srgb.count / 2], srgb[srgb.count - 1]]
 		} else {
 			let topLeft = accentSRGB.saturationComponent < 0.08 ? baseSRGB : baseSRGB.mixedSRGB(withFraction: 0.04, of: accentSRGB)
 			stops = [topLeft, topLeft.mixedSRGB(withFraction: 0.5, of: baseSRGB), baseSRGB]
 		}
-		let averageTint = rawStops.count >= 2 ? Self.averageSRGB(of: stops) : baseSRGB
-		self.tint = averageTint
+		self.tint = baseSRGB
 		self.accent = accentSRGB
 		self.gradientStops = stops
-		let dark = averageTint.isDarkTint
+		let style = SpaceTheme.sidebarTextStyle(r: baseSRGB.redComponent, g: baseSRGB.greenComponent, b: baseSRGB.blueComponent)
+		let dark = style.isDark
 		isDark = dark
 		self.grainOpacity = grainOpacity ?? (dark ? 0.028 : 0.016)
-		primaryText = NSColor.color(alpha: dark ? 0.92 : 0.88, dark: dark)
-		secondaryText = NSColor.color(alpha: dark ? 0.56 : 0.52, dark: dark)
+		let primary = NSColor(srgbRed: style.text.r, green: style.text.g, blue: style.text.b, alpha: 1)
+		primaryText = primary
+		secondaryText = primary.withAlphaComponent(dark ? 0.62 : 0.58)
 		pillFill = NSColor.color(alpha: 0.06, dark: dark)
 		selectedFill = NSColor.white.withAlphaComponent(dark ? 0.29 : 0.82)
 		hoverFill = NSColor.color(alpha: dark ? 0.09 : 0.06, dark: dark)
 		hairline = NSColor.color(alpha: 0.08, dark: dark)
 		pillHoverFill = NSColor.color(alpha: dark ? 0.14 : 0.10, dark: dark)
-		self.emptyViewportFill = emptyViewportFill ?? Self.emptyViewportFill(for: averageTint)
+		self.emptyViewportFill = emptyViewportFill ?? Self.emptyViewportFill(for: baseSRGB, isDark: dark)
 	}
 
-	private static func averageSRGB(of colors: [NSColor]) -> NSColor {
-		guard !colors.isEmpty else { return NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1) }
-		let count = CGFloat(colors.count)
-		let sum = colors.reduce((r: CGFloat(0), g: CGFloat(0), b: CGFloat(0))) { acc, color in
-			let srgb = color.usingColorSpace(.sRGB) ?? color
-			return (acc.r + srgb.redComponent, acc.g + srgb.greenComponent, acc.b + srgb.blueComponent)
-		}
-		return NSColor(srgbRed: sum.r / count, green: sum.g / count, blue: sum.b / count, alpha: 1)
-	}
-
-	static func emptyViewportFill(for tint: NSColor) -> NSColor {
+	static func emptyViewportFill(for tint: NSColor, isDark: Bool) -> NSColor {
 		let base = tint.usingColorSpace(.sRGB) ?? tint
-		return base.mixedSRGB(withFraction: base.isDarkTint ? 0.10 : 0.45, of: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+		return base.mixedSRGB(withFraction: isDark ? 0.10 : 0.45, of: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
 	}
 
 	init(tintHex: String, accentHex: String = SpaceTheme.default.accentHex, gradientHexes: [String] = []) {
@@ -359,7 +337,7 @@ struct SpacePalette: Equatable {
 		let t = min(1, max(0, fraction))
 		let stops = zip(gradientStops, target.gradientStops).map { $0.mixedSRGB(withFraction: t, of: $1) }
 		return SpacePalette(
-			tint: stops[0],
+			tint: tint.mixedSRGB(withFraction: t, of: target.tint),
 			accent: accent.mixedSRGB(withFraction: t, of: target.accent),
 			gradientStops: stops,
 			grainOpacity: grainOpacity * Float(1 - t) + target.grainOpacity * Float(t),

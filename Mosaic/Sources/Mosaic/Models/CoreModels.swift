@@ -422,15 +422,8 @@ struct SpaceTheme: Equatable, Hashable, Sendable, Identifiable {
 	}
 
 	var isDark: Bool {
-		let colors = Self.sampledRGBStops(swatchHexes.compactMap(Self.parseHexRGB))
-		guard !colors.isEmpty else { return true }
-		let n = Double(colors.count)
-		let avg = colors.reduce((r: 0.0, g: 0.0, b: 0.0)) { ($0.r + $1.r, $0.g + $1.g, $0.b + $1.b) }
-		return Self.isDarkRGB(r: avg.r / n, g: avg.g / n, b: avg.b / n)
-	}
-
-	static func sampledRGBStops<T>(_ items: [T]) -> [T] {
-		items.count > 3 ? [items[0], items[items.count / 2], items[items.count - 1]] : items
+		guard let rgb = Self.parseHexRGB(tintHex) else { return true }
+		return Self.isDarkRGB(r: rgb.r, g: rgb.g, b: rgb.b)
 	}
 
 	private static func singlePage(id: String, name: String, items: [(String, String)]) -> Page {
@@ -532,8 +525,63 @@ struct SpaceTheme: Equatable, Hashable, Sendable, Identifiable {
 		return (Double((value >> 16) & 0xFF) / 255.0, Double((value >> 8) & 0xFF) / 255.0, Double(value & 0xFF) / 255.0)
 	}
 
+	static func sidebarTextStyle(r: Double, g: Double, b: Double) -> (isDark: Bool, text: (r: Double, g: Double, b: Double)) {
+		func luminance(_ r: Double, _ g: Double, _ b: Double) -> Double {
+			func lin(_ c: Double) -> Double { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+			return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+		}
+		func contrast(_ a: Double, _ b: Double) -> Double {
+			(max(a, b) + 0.05) / (min(a, b) + 0.05)
+		}
+		func hslToRGB(h: Double, s: Double, l: Double) -> (Double, Double, Double) {
+			let c = (1 - abs(2 * l - 1)) * s
+			let x = c * (1 - abs((h * 6).truncatingRemainder(dividingBy: 2) - 1))
+			let m = l - c / 2
+			let (r1, g1, b1): (Double, Double, Double) = switch Int(h * 6) % 6 {
+				case 0: (c, x, 0)
+				case 1: (x, c, 0)
+				case 2: (0, c, x)
+				case 3: (0, x, c)
+				case 4: (x, 0, c)
+				default: (c, 0, x)
+			}
+			return (r1 + m, g1 + m, b1 + m)
+		}
+
+		let (r, g, b) = (min(max(r, 0), 1), min(max(g, 0), 1), min(max(b, 0), 1))
+		let baseLum = luminance(r, g, b)
+		var shaded = (r, g, b)
+		if baseLum > 0.10 {
+			let hi = max(r, g, b), lo = min(r, g, b), d = hi - lo
+			let l = (hi + lo) / 2
+			let s = d == 0 ? 0 : d / (1 - abs(2 * l - 1))
+			let rawH = d == 0 ? 0
+				: hi == r ? (g - b) / d + (g < b ? 6 : 0)
+				: hi == g ? (b - r) / d + 2
+				: (r - g) / d + 4
+			let h = rawH / 6
+			var (loL, hiL) = (0.0, l)
+			for _ in 0..<10 {
+				let mid = (loL + hiL) / 2
+				let candidate = hslToRGB(h: h, s: s, l: mid)
+				if luminance(candidate.0, candidate.1, candidate.2) > 0.10 {
+					hiL = mid
+				} else {
+					loL = mid
+					shaded = candidate
+				}
+			}
+		}
+
+		let darkText = (r: 0.30 * shaded.0, g: 0.30 * shaded.1, b: 0.30 * shaded.2)
+		let lightText = (r: 0.85 + 0.15 * shaded.0, g: 0.85 + 0.15 * shaded.1, b: 0.85 + 0.15 * shaded.2)
+		let isDark = contrast(baseLum, luminance(lightText.r, lightText.g, lightText.b))
+			>= contrast(baseLum, luminance(darkText.r, darkText.g, darkText.b))
+		return (isDark, isDark ? lightText : darkText)
+	}
+
 	static func isDarkRGB(r: Double, g: Double, b: Double) -> Bool {
-		0.2126 * r + 0.7152 * g + 0.0722 * b < 0.52
+		sidebarTextStyle(r: r, g: g, b: b).isDark
 	}
 
 	static func formatHexRGB(r: Double, g: Double, b: Double) -> String {

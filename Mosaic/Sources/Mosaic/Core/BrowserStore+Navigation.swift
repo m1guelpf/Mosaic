@@ -52,33 +52,40 @@ extension BrowserStore {
 		guard let space = resolvedSpace(for: spaceID) else { return nil }
 		let shouldSelect = select && kind != .agent
 		let timestamp = now
-		var list = siblings(for: kind, profileID: space.profileID, spaceID: space.id, folderID: folderID)
-		let afterIndex = afterTabID.flatMap { id in list.firstIndex { $0.id == id } }
-		let sortOrder = afterIndex.map { $0 + 1 }
-			?? (kind == .today ? (list.first.map { $0.sortOrder - 1 } ?? 0) : nextSortOrder(in: list.map(\.sortOrder)))
 		let tab = TabRecord(
 			id: uuid(), profileID: space.profileID,
 			spaceID: kind == .favorite ? nil : space.id,
 			folderID: kind == .pinned ? folderID : nil,
 			kind: kind, title: URLResolver.resolvedTitle(title, for: url),
 			url: url.absoluteString, pinnedURL: (kind == .pinned || kind == .favorite) ? url.absoluteString : nil,
-			sortOrder: sortOrder,
+			sortOrder: 0,
 			createdAt: timestamp, lastActivatedAt: shouldSelect ? timestamp : nil
 		)
-		if let afterIndex {
-			list.insert(tab, at: afterIndex + 1)
-			return insertTab(tab, in: space.id, select: shouldSelect, orderedSiblings: list)
-		}
-		return insertTab(tab, in: space.id, select: shouldSelect)
+		return insertNewTab(tab, in: space, insertAfter: afterTabID, prependIfUnanchored: kind == .today, select: shouldSelect)
 	}
 
-	private func insertTab(_ tab: TabRecord, in spaceID: Space.ID, select: Bool, orderedSiblings: [TabRecord]? = nil) -> TabRecord {
-		let batch = orderedSiblings.map(Self.assignSortOrder) ?? [tab]
-		saveTabs(batch, spaceActiveTabs: select ? [(spaceID, tab.id)] : [])
-		if select {
-			setActiveSpaceID(spaceID); activeTabID = tab.id
+	private func insertNewTab(
+		_ tab: TabRecord, in space: Space,
+		insertAfter anchorID: TabRecord.ID? = nil,
+		prependIfUnanchored: Bool = false,
+		select: Bool
+	) -> TabRecord {
+		var copy = tab
+		let existing = siblingItems(for: copy.kind, profileID: space.profileID, spaceID: space.id, folderID: copy.folderID)
+		let (updatedFolders, updatedTabs): ([Folder], [TabRecord])
+		if let idx = anchorID.flatMap({ id in existing.firstIndex { $0.id == id } }) {
+			(updatedFolders, updatedTabs) = placeItem(.tab(copy), in: existing, at: idx + 1)
+		} else {
+			copy.sortOrder = prependIfUnanchored
+				? (existing.first.map { $0.sortOrder - 1 } ?? 0)
+				: nextSortOrder(in: existing.map(\.sortOrder))
+			(updatedFolders, updatedTabs) = ([], [copy])
 		}
-		return tabs[id: tab.id] ?? tab
+		saveRecords(folders: updatedFolders, tabs: updatedTabs, spaceActiveTabs: select ? [(space.id, copy.id)] : [])
+		if select {
+			setActiveSpaceID(space.id); activeTabID = copy.id
+		}
+		return tabs[id: copy.id] ?? copy
 	}
 
 	@discardableResult
@@ -134,18 +141,15 @@ extension BrowserStore {
 	func duplicateTab(_ tabID: TabRecord.ID, select: Bool = true) -> TabRecord? {
 		guard let tab = tabs[id: tabID], let space = resolvedSpace(for: tab.spaceID) else { return nil }
 		let targetKind: TabKind = (tab.kind == .favorite || tab.kind == .agent) ? .today : tab.kind
-		let targetFolderID = targetKind == .pinned ? tab.folderID : nil
-		var list = siblings(for: targetKind, profileID: space.profileID, spaceID: space.id, folderID: targetFolderID)
-		let insertIndex = list.firstIndex { $0.id == tabID }.map { $0 + 1 } ?? list.count
 		let timestamp = now
 		let duplicate = TabRecord(
-			id: uuid(), profileID: space.profileID, spaceID: space.id, folderID: targetFolderID,
+			id: uuid(), profileID: space.profileID, spaceID: space.id,
+			folderID: targetKind == .pinned ? tab.folderID : nil,
 			kind: targetKind, title: tab.title, url: tab.url,
-			pinnedURL: (targetKind == .pinned || targetKind == .favorite) ? (tab.pinnedURL ?? tab.url) : nil,
-			sortOrder: insertIndex, createdAt: timestamp, lastActivatedAt: select ? timestamp : nil, customTitle: tab.customTitle
+			pinnedURL: targetKind == .pinned ? (tab.pinnedURL ?? tab.url) : nil,
+			sortOrder: 0, createdAt: timestamp, lastActivatedAt: select ? timestamp : nil, customTitle: tab.customTitle
 		)
-		list.insert(duplicate, at: insertIndex)
-		return insertTab(duplicate, in: space.id, select: select, orderedSiblings: list)
+		return insertNewTab(duplicate, in: space, insertAfter: tabID, select: select)
 	}
 
 	@discardableResult
@@ -175,12 +179,12 @@ extension BrowserStore {
 		var spaceUpdates = spaceActiveTabUpdates(removing: [tabID], targetSpaceID: oldSpaceID, fallback: fallback, excludingSpaceID: targetSpaceID)
 		spaceUpdates.append((targetSpaceID, tabID))
 
-		let reordered = reorderedMoveTabs(
+		let reordered = reorderedMoveRecords(
 			tabID, toKind: tab.kind == .favorite ? .today : tab.kind,
 			profileID: targetSpace.profileID, spaceID: targetSpaceID, folderID: nil, at: .max,
 			lastActivatedAt: select ? now : nil
 		)
-		saveTabs(reordered, spaceActiveTabs: spaceUpdates)
+		saveRecords(folders: reordered.folders, tabs: reordered.tabs, spaceActiveTabs: spaceUpdates)
 
 		if select {
 			if targetSpaceID != activeSpaceID {
@@ -236,19 +240,21 @@ extension BrowserStore {
 		guard let tab = tabs[id: tabID], let space = activeSpace else { return }
 		let targetSpaceID = tab.spaceID ?? space.id
 		let targetProfileID = kind == .favorite ? tab.profileID : (spaces[id: targetSpaceID]?.profileID ?? tab.profileID)
-		saveTabs(reorderedMoveTabs(tabID, toKind: kind, profileID: targetProfileID, spaceID: targetSpaceID, folderID: folderID, at: .max))
+		let reordered = reorderedMoveRecords(tabID, toKind: kind, profileID: targetProfileID, spaceID: targetSpaceID, folderID: folderID, at: .max)
+		saveRecords(folders: reordered.folders, tabs: reordered.tabs)
 	}
 
 	func moveTab(_ tabID: TabRecord.ID, toKind kind: TabKind, spaceID: Space.ID, folderID: Folder.ID?, at index: Int) {
 		guard let space = spaces[id: spaceID] else { return }
-		saveTabs(reorderedMoveTabs(tabID, toKind: kind, profileID: space.profileID, spaceID: spaceID, folderID: folderID, at: index))
+		let reordered = reorderedMoveRecords(tabID, toKind: kind, profileID: space.profileID, spaceID: spaceID, folderID: folderID, at: index)
+		saveRecords(folders: reordered.folders, tabs: reordered.tabs)
 	}
 
-	private func reorderedMoveTabs(
+	private func reorderedMoveRecords(
 		_ tabID: TabRecord.ID, toKind kind: TabKind, profileID: Profile.ID,
 		spaceID: Space.ID, folderID: Folder.ID?, at index: Int, lastActivatedAt: Date? = nil
-	) -> [TabRecord] {
-		guard var moving = tabs[id: tabID] else { return [] }
+	) -> (folders: [Folder], tabs: [TabRecord]) {
+		guard var moving = tabs[id: tabID] else { return ([], []) }
 		moving.kind = kind
 		moving.profileID = profileID
 		moving.spaceID = kind == .favorite ? nil : spaceID
@@ -257,27 +263,70 @@ extension BrowserStore {
 		if let lastActivatedAt {
 			moving.lastActivatedAt = lastActivatedAt
 		}
+		let existing = siblingItems(for: kind, profileID: profileID, spaceID: spaceID, folderID: folderID)
+		return placeItem(.tab(moving), in: existing, at: index)
+	}
 
-		var targetSiblings = siblings(for: kind, profileID: profileID, spaceID: spaceID, folderID: folderID)
-		targetSiblings.removeAll { $0.id == tabID }
-		targetSiblings.insert(moving, at: max(0, min(index, targetSiblings.count)))
-		return Self.assignSortOrder(targetSiblings).filter { tabs[id: $0.id] != $0 }
+	private func siblingItems(
+		for kind: TabKind, profileID: Profile.ID, spaceID: Space.ID, folderID: Folder.ID?
+	) -> [PinnedSidebarItem] {
+		kind == .pinned
+			? pinnedItems(in: spaceID, folderID: folderID)
+			: siblings(for: kind, profileID: profileID, spaceID: spaceID, folderID: nil).map(PinnedSidebarItem.tab)
+	}
+
+	private func placeItem(
+		_ item: PinnedSidebarItem, in existing: [PinnedSidebarItem], at index: Int
+	) -> (folders: [Folder], tabs: [TabRecord]) {
+		var items = existing
+		items.removeAll { $0.id == item.id }
+		items.insert(item, at: max(0, min(index, items.count)))
+		return diffSortOrders(items)
+	}
+
+	private func diffSortOrders(_ items: [PinnedSidebarItem]) -> (folders: [Folder], tabs: [TabRecord]) {
+		var updatedFolders: [Folder] = []
+		var updatedTabs: [TabRecord] = []
+		for (order, item) in items.enumerated() {
+			switch item {
+				case var .folder(folder):
+					folder.sortOrder = order
+					if folders[id: folder.id] != folder { updatedFolders.append(folder) }
+				case var .tab(tab):
+					tab.sortOrder = order
+					if tabs[id: tab.id] != tab { updatedTabs.append(tab) }
+			}
+		}
+		return (updatedFolders, updatedTabs)
 	}
 
 	// MARK: - Folders
 
 	@discardableResult
 	func createFolder(name: String, in spaceID: Space.ID? = nil, parentFolderID: Folder.ID? = nil) -> Folder? {
-		guard let targetSpaceID = spaceID ?? activeSpaceID else { return nil }
-		let folderSiblings = parentFolderID.map { childFolders(of: $0) } ?? rootFolders(in: targetSpaceID)
+		let parent = parentFolderID.flatMap { folders[id: $0] }
+		guard parentFolderID == nil || parent != nil else { return nil }
+		guard let targetSpaceID = parent?.spaceID ?? spaceID ?? activeSpaceID,
+		      spaceID == nil || spaceID == targetSpaceID,
+		      spaces[id: targetSpaceID] != nil else { return nil }
 		let folder = Folder(
 			id: uuid(), spaceID: targetSpaceID, parentFolderID: parentFolderID,
 			name: name.nonEmptyTrimmed ?? "Folder", isExpanded: true,
-			sortOrder: nextSortOrder(in: folderSiblings.map(\.sortOrder))
+			sortOrder: nextSortOrder(in: pinnedItems(in: targetSpaceID, folderID: parentFolderID).map(\.sortOrder))
 		)
-		folders.append(folder)
-		writeDB { try Folder.insert { folder }.execute($0) }
+		saveRecords(folders: [folder])
 		return folder
+	}
+
+	@discardableResult
+	func moveFolder(_ folderID: Folder.ID, parentFolderID: Folder.ID?, at index: Int) -> Bool {
+		guard var moving = folders[id: folderID],
+		      canMoveFolder(folderID, toParent: parentFolderID, in: moving.spaceID) else { return false }
+		moving.parentFolderID = parentFolderID
+		let (updatedFolders, updatedTabs) = placeItem(.folder(moving), in: pinnedItems(in: moving.spaceID, folderID: parentFolderID), at: index)
+		guard !updatedFolders.isEmpty || !updatedTabs.isEmpty else { return false }
+		saveRecords(folders: updatedFolders, tabs: updatedTabs)
+		return true
 	}
 
 	func renameFolder(_ folderID: Folder.ID, name: String) {
@@ -292,17 +341,32 @@ extension BrowserStore {
 	}
 
 	func deleteFolder(_ folderID: Folder.ID) {
-		guard folders[id: folderID] != nil else { return }
+		guard let target = folders[id: folderID] else { return }
+		let parentID = target.parentFolderID
 		var removed: Set<Folder.ID> = []
-		var stack = [folderID]
-		while let id = stack.popLast(), removed.insert(id).inserted {
-			stack.append(contentsOf: childFolders(of: id).map(\.id))
+		var unwrapped: [PinnedSidebarItem] = []
+		func collect(_ id: Folder.ID) {
+			guard removed.insert(id).inserted else { return }
+			for item in pinnedItems(in: target.spaceID, folderID: id) {
+				switch item {
+					case var .tab(tab): tab.folderID = parentID; unwrapped.append(.tab(tab))
+					case let .folder(sub): collect(sub.id)
+				}
+			}
 		}
+		collect(folderID)
+
+		var parentItems = pinnedItems(in: target.spaceID, folderID: parentID)
+		if let idx = parentItems.firstIndex(where: { $0.id == folderID }) {
+			parentItems.replaceSubrange(idx...idx, with: unwrapped)
+		} else {
+			parentItems.append(contentsOf: unwrapped)
+		}
+		let (updatedFolders, updatedTabs) = diffSortOrders(parentItems)
 		folders.removeAll { removed.contains($0.id) }
-		for i in tabs.indices where tabs[i].folderID.map(removed.contains) == true {
-			tabs[i].folderID = nil
+		saveRecords(folders: updatedFolders, tabs: updatedTabs) { db in
+			try Folder.find(folderID).delete().execute(db)
 		}
-		writeDB { try Folder.find(folderID).delete().execute($0) }
 	}
 
 	// MARK: - Navigation & History
@@ -420,10 +484,6 @@ extension BrowserStore {
 			try HistoryVisit.where { $0.profileID.eq(profileID) }.delete().execute(db)
 			try PaletteSelection.where { $0.id.profileID.eq(profileID) }.delete().execute(db)
 		}
-	}
-
-	private static func assignSortOrder(_ tabs: [TabRecord]) -> [TabRecord] {
-		tabs.enumerated().map { var copy = $1; copy.sortOrder = $0; return copy }
 	}
 
 	func computeActiveTabReplacement(removing removedIDs: Set<TabRecord.ID>, anchorID: TabRecord.ID? = nil) -> (shouldReplace: Bool, nextID: TabRecord.ID?) {

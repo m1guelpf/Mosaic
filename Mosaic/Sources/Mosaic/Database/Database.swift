@@ -38,7 +38,7 @@ extension DependencyValues {
 		defaultDatabase = database
 	}
 
-	private static func makeDatabaseMigrator() -> DatabaseMigrator {
+	static func makeDatabaseMigrator() -> DatabaseMigrator {
 		var migrator = DatabaseMigrator()
 		#if DEBUG
 		migrator.eraseDatabaseOnSchemaChange = true
@@ -180,6 +180,27 @@ extension DependencyValues {
 		}
 		migrator.registerMigration("v2") { db in
 			try db.execute(sql: #"ALTER TABLE "spaces" ADD COLUMN "gradientHexes" TEXT"#)
+		}
+		migrator.registerMigration("v3") { db in
+			try db.execute(
+				sql: """
+				UPDATE "folders" SET "sortOrder" = r."ord"
+				FROM (
+				  SELECT "id", ROW_NUMBER() OVER (PARTITION BY "spaceID", "parentFolderID" ORDER BY "sortOrder", rowid) - 1 AS "ord"
+				  FROM "folders"
+				) AS r
+				WHERE "folders"."id" = r."id";
+				UPDATE "tabRecords" SET "sortOrder" = r."ord"
+				FROM (
+				  SELECT "id",
+				    (SELECT COUNT(*) FROM "folders" f WHERE f."spaceID" = t."spaceID" AND f."parentFolderID" IS t."folderID")
+				      + ROW_NUMBER() OVER (PARTITION BY "spaceID", "folderID" ORDER BY "sortOrder", rowid) - 1 AS "ord"
+				  FROM "tabRecords" t
+				  WHERE "kind" = 'pinned' AND "spaceID" IS NOT NULL
+				) AS r
+				WHERE "tabRecords"."id" = r."id";
+				"""
+			)
 		}
 		return migrator
 	}

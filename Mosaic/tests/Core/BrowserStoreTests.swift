@@ -676,12 +676,15 @@ extension CoreSuite.Store {
 				let rowScreen = window.convertToScreen(page.spaceHeaderRow.convert(page.spaceHeaderRow.bounds, to: nil))
 				let popoverWindowFrame = try #require(themeHost.view.window?.frame)
 				#expect(abs(popoverWindowFrame.maxY - rowScreen.minY) <= 4)
-				let selectThemeAndCheckAnimation: @MainActor (SpaceTheme) async -> Bool = { theme in
+				let selectThemeAndCheckAnimation: @MainActor (SpaceTheme) async -> (background: Bool, sidebarText: Bool) = { theme in
 					themeHost.rootView.onSelectTheme(theme)
 					return await withCheckedContinuation { cont in
 						DispatchQueue.main.async {
 							MainActor.assumeIsolated {
-								cont.resume(returning: controller.backgroundView.gradientLayer.animation(forKey: "themeColors") != nil)
+								cont.resume(returning: (
+									controller.backgroundView.gradientLayer.animation(forKey: "themeColors") != nil,
+									page.layer?.animation(forKey: kCATransition) != nil
+								))
 							}
 						}
 					}
@@ -694,14 +697,14 @@ extension CoreSuite.Store {
 				let skyColors = try #require(controller.backgroundView.gradientLayer.colors as? [CGColor])
 				#expect(skyColors.count == 3)
 				#expect(skyColors.last == NSColor(mosaicHex: brandSky.tintHex).cgColor)
-				#expect(animatedSky == expectAnimation)
+				#expect(animatedSky.background == expectAnimation && animatedSky.sidebarText == expectAnimation)
 
 				let animatedCoral = await selectThemeAndCheckAnimation(analogousCoral)
 				#expect(store.spaces[id: space.id]?.theme == analogousCoral)
 				#expect(store.spaces[id: space.id]?.gradientHexes == analogousCoral.encodedGradientHexes)
 				let gradientColors = try #require(controller.backgroundView.gradientLayer.colors as? [CGColor])
 				#expect(gradientColors == analogousCoral.gradientHexes.map { NSColor(mosaicHex: $0).cgColor })
-				#expect(animatedCoral == expectAnimation)
+				#expect(animatedCoral.background == expectAnimation && animatedCoral.sidebarText == expectAnimation)
 				themePopover.close()
 
 				// Change Space Icon anchors character palette to the row's icon badge and commits picked emoji.
@@ -897,7 +900,306 @@ extension CoreSuite.Store {
 			let blended = SpacePalette(theme: brandSky).blended(toward: SpacePalette(theme: analogousSky), fraction: 0.5)
 			#expect(blended.gradientStops.count == 3)
 		}
+
+		@Test func `Sidebar text color tints from primary color and picks higher WCAG contrast`() throws {
+			func hex(of rgb: (r: Double, g: Double, b: Double)) -> String {
+				SpaceTheme.formatHexRGB(r: rgb.r, g: rgb.g, b: rgb.b)
+			}
+			func hex(of color: NSColor) throws -> String {
+				let srgb = try #require(color.usingColorSpace(.sRGB))
+				return SpaceTheme.formatHexRGB(r: srgb.redComponent, g: srgb.greenComponent, b: srgb.blueComponent)
+			}
+
+			// Arc reference space (#514056): light candidate #E5E2E6 wins.
+			let purple = try #require(SpaceTheme.parseHexRGB("#514056"))
+			let purpleLight = SpaceTheme.sidebarTextStyle(r: purple.r, g: purple.g, b: purple.b)
+			#expect(purpleLight.isDark && hex(of: purpleLight.text) == "#E5E2E6")
+
+			// Neutral gray switches from light to dark text between #747474 and #757575.
+			let g74 = try #require(SpaceTheme.parseHexRGB("#747474"))
+			let g75 = try #require(SpaceTheme.parseHexRGB("#757575"))
+			let style74 = SpaceTheme.sidebarTextStyle(r: g74.r, g: g74.g, b: g74.b)
+			let style75 = SpaceTheme.sidebarTextStyle(r: g75.r, g: g75.g, b: g75.b)
+			#expect(style74.isDark && hex(of: style74.text) == "#E6E6E6")
+			#expect(!style75.isDark && hex(of: style75.text) == "#1B1B1B")
+
+			// Gradients decide appearance and text color solely from the primary color, not averaged stops.
+			let darkPrimaryGradient = SpaceTheme(id: "g-dark", name: "Dark", tintHex: "#514056", gradientHexes: ["#514056", "#FFFFFF", "#FFFFFF"])
+			let lightPrimaryGradient = SpaceTheme(id: "g-light", name: "Light", tintHex: "#F2EAE4", gradientHexes: ["#F2EAE4", "#000000", "#000000"])
+			let darkPalette = SpacePalette(theme: darkPrimaryGradient)
+			let lightPalette = SpacePalette(theme: lightPrimaryGradient)
+			#expect(darkPrimaryGradient.isDark && darkPalette.isDark)
+			#expect(!lightPrimaryGradient.isDark && !lightPalette.isDark)
+			#expect(try hex(of: darkPalette.primaryText) == "#E5E2E6")
+			#expect(try hex(of: lightPalette.primaryText) == "#231811")
+			#expect(lightPalette.primaryText == SpacePalette(theme: SpaceTheme.presetPages[0].presets[0]).primaryText)
+			#expect(try hex(of: darkPalette.secondaryText) == "#E5E2E6")
+		}
+
+		@Test func `Folders interleave with pinned tabs, persist order, prevent cycles, and preserve navigable order`() throws {
+			let store = BrowserStore()
+			let spaceID = try #require(store.activeSpaceID)
+
+			let tabA = try #require(store.openTab(url: URL(string: "https://a.example")!, title: "A", kind: .pinned, in: spaceID))
+			let folderDocs = try #require(store.createFolder(name: "Docs", in: spaceID))
+			let tabB = try #require(store.openTab(url: URL(string: "https://b.example")!, title: "B", kind: .pinned, in: spaceID))
+			let folderWork = try #require(store.createFolder(name: "Work", in: spaceID))
+
+			// Creation order interleaves folders and pinned tabs in a single sortOrder sequence.
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tabA.id, folderDocs.id, tabB.id, folderWork.id])
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.sortOrder), [0, 1, 2, 3])
+
+			// Duplicating and insertAfter shift sibling folders without colliding sortOrders.
+			let dupA = try #require(store.duplicateTab(tabA.id))
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tabA.id, dupA.id, folderDocs.id, tabB.id, folderWork.id])
+			let afterB = try #require(store.openTab(url: URL(string: "https://b2.example")!, title: "B2", kind: .pinned, in: spaceID, insertAfter: tabB.id))
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tabA.id, dupA.id, folderDocs.id, tabB.id, afterB.id, folderWork.id])
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.sortOrder), [0, 1, 2, 3, 4, 5])
+
+			// Reordering a folder to the top, middle, and bottom among pinned tabs persists across SQLite reload.
+			#expect(store.moveFolder(folderWork.id, parentFolderID: nil, at: 1))
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tabA.id, folderWork.id, dupA.id, folderDocs.id, tabB.id, afterB.id])
+			#expect(!store.moveFolder(folderWork.id, parentFolderID: nil, at: 1))
+
+			// Nesting folders and interleaving subfolders with child pinned tabs.
+			let docTab1 = try #require(store.openTab(url: URL(string: "https://doc1.example")!, title: "Doc 1", kind: .pinned, in: spaceID, folderID: folderDocs.id))
+			let docTab2 = try #require(store.openTab(url: URL(string: "https://doc2.example")!, title: "Doc 2", kind: .pinned, in: spaceID, folderID: folderDocs.id))
+			#expect(store.moveFolder(folderWork.id, parentFolderID: folderDocs.id, at: 1))
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: folderDocs.id).map(\.id), [docTab1.id, folderWork.id, docTab2.id])
+			let workTab = try #require(store.openTab(url: URL(string: "https://work.example")!, title: "Work 1", kind: .pinned, in: spaceID, folderID: folderWork.id))
+
+			// Cycle guard rejects moving a folder into itself or any descendant.
+			#expect(!store.moveFolder(folderDocs.id, parentFolderID: folderDocs.id, at: 0))
+			#expect(!store.moveFolder(folderDocs.id, parentFolderID: folderWork.id, at: 0))
+
+			// orderedNavigableTabs walks Favorites -> interleaved pinned tree -> Today.
+			let fav = try #require(store.openTab(url: URL(string: "https://fav.example")!, title: "Fav", kind: .favorite))
+			let today = try #require(store.openTab(url: URL(string: "https://today.example")!, title: "Today", kind: .today, in: spaceID))
+			expectNoDifference(
+				store.orderedNavigableTabs(in: spaceID).map(\.id),
+				[fav.id, tabA.id, dupA.id, docTab1.id, workTab.id, docTab2.id, tabB.id, afterB.id, today.id]
+			)
+
+			// Reload from SQLite preserves exact interleaved hierarchy.
+			let reloaded = BrowserStore(database: store.database)
+			expectNoDifference(reloaded.pinnedItems(in: spaceID).map(\.id), [tabA.id, dupA.id, folderDocs.id, tabB.id, afterB.id])
+			expectNoDifference(reloaded.pinnedItems(in: spaceID, folderID: folderDocs.id).map(\.id), [docTab1.id, folderWork.id, docTab2.id])
+
+			// Deleting a nested subfolder unwraps its tabs in place inside its parent folder.
+			reloaded.deleteFolder(folderWork.id)
+			expectNoDifference(reloaded.pinnedItems(in: spaceID, folderID: folderDocs.id).map(\.id), [docTab1.id, workTab.id, docTab2.id])
+			expectNoDifference(reloaded.pinnedItems(in: spaceID, folderID: folderDocs.id).map(\.sortOrder), [0, 1, 2])
+			#expect(reloaded.tabs[id: workTab.id]?.folderID == folderDocs.id)
+			let reloadedAfterSubDelete = BrowserStore(database: store.database)
+			expectNoDifference(reloadedAfterSubDelete.pinnedItems(in: spaceID, folderID: folderDocs.id).map(\.id), [docTab1.id, workTab.id, docTab2.id])
+
+			// Deleting a root folder unwraps its tabs in place without sortOrder collisions.
+			reloadedAfterSubDelete.deleteFolder(folderDocs.id)
+			expectNoDifference(reloadedAfterSubDelete.pinnedItems(in: spaceID).map(\.id), [tabA.id, dupA.id, docTab1.id, workTab.id, docTab2.id, tabB.id, afterB.id])
+			expectNoDifference(reloadedAfterSubDelete.pinnedItems(in: spaceID).map(\.sortOrder), [0, 1, 2, 3, 4, 5, 6])
+			let reloadedAfterDelete = BrowserStore(database: store.database)
+			expectNoDifference(reloadedAfterDelete.pinnedItems(in: spaceID).map(\.id), [tabA.id, dupA.id, docTab1.id, workTab.id, docTab2.id, tabB.id, afterB.id])
+		}
+
+		@Test func `Database migration v3 preserves legacy folders-first order with unified sortOrders`() throws {
+			var configuration = Configuration()
+			configuration.foreignKeysEnabled = true
+			let db = try SQLiteData.defaultDatabase(configuration: configuration)
+			let migrator = DependencyValues.makeDatabaseMigrator()
+			try migrator.migrate(db, upTo: "v2")
+
+			let profileID = UUID()
+			let spaceID = UUID()
+			let folderA = UUID()
+			let folderB = UUID()
+			let subFolder = UUID()
+			let rootTab1 = UUID()
+			let rootTab2 = UUID()
+			let childTab1 = UUID()
+			let childTab2 = UUID()
+
+			try db.write { db in
+				try Profile.insert { Profile(id: profileID, name: "Personal", createdAt: testBaseDate) }.execute(db)
+				try Space.insert { Space(id: spaceID, profileID: profileID, name: "Personal") }.execute(db)
+				// Legacy databases gave folders and pinned tabs independent 0, 1, ... sortOrders.
+				try Folder.insert {
+					Folder(id: folderA, spaceID: spaceID, parentFolderID: nil, name: "A", sortOrder: 0)
+					Folder(id: folderB, spaceID: spaceID, parentFolderID: nil, name: "B", sortOrder: 1)
+					Folder(id: subFolder, spaceID: spaceID, parentFolderID: folderA, name: "Sub", sortOrder: 0)
+				}.execute(db)
+				try TabRecord.insert {
+					TabRecord(id: rootTab1, profileID: profileID, spaceID: spaceID, folderID: nil, kind: .pinned, title: "R1", url: "https://r1.example", pinnedURL: "https://r1.example", sortOrder: 0, createdAt: testBaseDate)
+					TabRecord(id: rootTab2, profileID: profileID, spaceID: spaceID, folderID: nil, kind: .pinned, title: "R2", url: "https://r2.example", pinnedURL: "https://r2.example", sortOrder: 1, createdAt: testBaseDate)
+					TabRecord(id: childTab1, profileID: profileID, spaceID: spaceID, folderID: folderA, kind: .pinned, title: "C1", url: "https://c1.example", pinnedURL: "https://c1.example", sortOrder: 0, createdAt: testBaseDate)
+					TabRecord(id: childTab2, profileID: profileID, spaceID: spaceID, folderID: folderA, kind: .pinned, title: "C2", url: "https://c2.example", pinnedURL: "https://c2.example", sortOrder: 1, createdAt: testBaseDate)
+				}.execute(db)
+			}
+
+			try migrator.migrate(db)
+			let store = BrowserStore(database: db)
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: nil).map(\.id), [folderA, folderB, rootTab1, rootTab2])
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: nil).map(\.sortOrder), [0, 1, 2, 3])
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: folderA).map(\.id), [subFolder, childTab1, childTab2])
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: folderA).map(\.sortOrder), [0, 1, 2])
+		}
+
+		@Test func `SpacePageView outline drag-and-drop reorders folders among pinned tabs and enforces drop boundaries`() throws {
+			let store = BrowserStore()
+			let spaceID = try #require(store.activeSpaceID)
+
+			let folderA = try #require(store.createFolder(name: "Docs", in: spaceID))
+			let tab1 = try #require(store.openTab(url: URL(string: "https://one.example")!, title: "One", kind: .pinned, in: spaceID))
+			let tab2 = try #require(store.openTab(url: URL(string: "https://two.example")!, title: "Two", kind: .pinned, in: spaceID))
+			let folderB = try #require(store.createFolder(name: "Tools", in: spaceID))
+			let childTab = try #require(store.openTab(url: URL(string: "https://child.example")!, title: "Child", kind: .pinned, in: spaceID, folderID: folderB.id))
+			let today1 = try #require(store.openTab(url: URL(string: "https://today1.example")!, title: "Today 1", kind: .today, in: spaceID))
+			let today2 = try #require(store.openTab(url: URL(string: "https://today2.example")!, title: "Today 2", kind: .today, in: spaceID))
+
+			let sidebar = SidebarViewController(store: store, adblockManager: AdblockManager())
+			let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 228, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+			window.isReleasedWhenClosed = false
+			window.contentViewController = sidebar
+			sidebar.view.frame = NSRect(x: 0, y: 0, width: 228, height: 700)
+			sidebar.view.layoutSubtreeIfNeeded()
+			defer { window.close() }
+
+			let page = try #require(sidebar.view.recursiveSubviews.compactMap { $0 as? SpacePageView }.first)
+			page.reloadOutline(animated: false)
+
+			func rootKinds() -> [SidebarNode.Kind] {
+				(0..<page.outlineView(page.outlineView, numberOfChildrenOfItem: nil)).compactMap {
+					(page.outlineView(page.outlineView, child: $0, ofItem: nil) as? SidebarNode)?.kind
+				}
+			}
+			func node(for kind: SidebarNode.Kind) throws -> SidebarNode {
+				for row in 0..<page.outlineView.numberOfRows {
+					if let node = page.outlineView.item(atRow: row) as? SidebarNode, node.kind == kind {
+						return node
+					}
+				}
+				throw NSError(domain: "Test", code: 1)
+			}
+			func makeDragInfo(type: NSPasteboard.PasteboardType, id: UUID) -> MockDraggingInfo {
+				let pb = NSPasteboard.withUniqueName()
+				pb.clearContents()
+				pb.setString(id.uuidString, forType: type)
+				return MockDraggingInfo(pasteboard: pb)
+			}
+
+			expectNoDifference(rootKinds(), [.folder(folderA.id), .tab(tab1.id), .tab(tab2.id), .folder(folderB.id), .divider, .newTabButton, .tab(today2.id), .tab(today1.id)])
+
+			// Folders produce folder pasteboard items; divider and New Tab button are not draggable.
+			let folderNodeA = try node(for: .folder(folderA.id))
+			let folderWriter = try #require(page.outlineView(page.outlineView, pasteboardWriterForItem: folderNodeA) as? NSPasteboardItem)
+			#expect(folderWriter.string(forType: mosaicFolderDragPasteboardType) == folderA.id.uuidString)
+			#expect(folderWriter.string(forType: mosaicTabDragPasteboardType) == nil)
+			#expect(page.outlineView(page.outlineView, pasteboardWriterForItem: try node(for: .divider)) == nil)
+			#expect(page.outlineView(page.outlineView, pasteboardWriterForItem: try node(for: .newTabButton)) == nil)
+
+			// Favorites grid rejects folder drops.
+			let folderADrag = makeDragInfo(type: mosaicFolderDragPasteboardType, id: folderA.id)
+			#expect(page.favoritesGrid.draggingEntered(folderADrag) == [])
+			#expect(!page.favoritesGrid.performDragOperation(folderADrag))
+
+			// Folder drags cannot drop onto themselves, into Today tabs, or below the divider.
+			#expect(page.outlineView(page.outlineView, validateDrop: folderADrag, proposedItem: folderNodeA, proposedChildIndex: NSOutlineViewDropOnItemIndex) == [])
+			#expect(page.outlineView(page.outlineView, validateDrop: folderADrag, proposedItem: nil, proposedChildIndex: 5) == []) // between divider & New Tab
+			#expect(page.outlineView(page.outlineView, validateDrop: folderADrag, proposedItem: nil, proposedChildIndex: 6) == []) // Today section
+
+			// Dragging folder A downward between tab1 and tab2 (gap index 2 -> final index 1).
+			#expect(page.outlineView(page.outlineView, validateDrop: folderADrag, proposedItem: nil, proposedChildIndex: 2) == .move)
+			#expect(page.outlineView(page.outlineView, acceptDrop: folderADrag, item: nil, childIndex: 2))
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tab1.id, folderA.id, tab2.id, folderB.id])
+			expectNoDifference(rootKinds().prefix(4).map { $0 }, [.tab(tab1.id), .folder(folderA.id), .tab(tab2.id), .folder(folderB.id)])
+
+			// Dragging folder A to the very bottom of pinned items (right above the divider, gap index 4 -> final index 3).
+			#expect(page.outlineView(page.outlineView, validateDrop: folderADrag, proposedItem: nil, proposedChildIndex: 4) == .move)
+			#expect(page.outlineView(page.outlineView, acceptDrop: folderADrag, item: nil, childIndex: 4))
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tab1.id, tab2.id, folderB.id, folderA.id])
+
+			// Dragging a tab above all folders (gap index 0) and between folders.
+			let tab2Drag = makeDragInfo(type: mosaicTabDragPasteboardType, id: tab2.id)
+			#expect(page.outlineView(page.outlineView, acceptDrop: tab2Drag, item: nil, childIndex: 0))
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tab2.id, tab1.id, folderB.id, folderA.id])
+
+			// Dragging folder A into expanded folder B below childTab (gap index 1 inside folder B).
+			let folderNodeB = try node(for: .folder(folderB.id))
+			#expect(page.outlineView(page.outlineView, validateDrop: folderADrag, proposedItem: folderNodeB, proposedChildIndex: 1) == .move)
+			#expect(page.outlineView(page.outlineView, acceptDrop: folderADrag, item: folderNodeB, childIndex: 1))
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: folderB.id).map(\.id), [childTab.id, folderA.id])
+
+			// Ancestor folder B cannot be dropped into its descendant folder A.
+			let folderBDrag = makeDragInfo(type: mosaicFolderDragPasteboardType, id: folderB.id)
+			let nestedFolderNodeA = try node(for: .folder(folderA.id))
+			#expect(page.outlineView(page.outlineView, validateDrop: folderBDrag, proposedItem: nestedFolderNodeA, proposedChildIndex: NSOutlineViewDropOnItemIndex) == [])
+			#expect(!page.outlineView(page.outlineView, acceptDrop: folderBDrag, item: nestedFolderNodeA, childIndex: NSOutlineViewDropOnItemIndex))
+
+			// Dragging nested folder A back out to root at index 0.
+			#expect(page.outlineView(page.outlineView, acceptDrop: folderADrag, item: nil, childIndex: 0))
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [folderA.id, tab2.id, tab1.id, folderB.id])
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: folderB.id).map(\.id), [childTab.id])
+
+			// Dropping onto a collapsed folder that displays its active child inserts cleanly at index 0.
+			store.selectTab(childTab.id)
+			store.setFolderExpanded(folderB.id, isExpanded: false)
+			page.reloadOutline(animated: false)
+			let collapsedNodeB = try node(for: .folder(folderB.id))
+			#expect(page.outlineView(page.outlineView, validateDrop: folderADrag, proposedItem: collapsedNodeB, proposedChildIndex: 1) == .move)
+			#expect(page.outlineView(page.outlineView, acceptDrop: folderADrag, item: collapsedNodeB, childIndex: 1))
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: folderB.id).map(\.id), [folderA.id, childTab.id])
+
+			// Reordering Today tabs downward adjusts gap index accurately (today2 is index 0, today1 is index 1).
+			let today2Drag = makeDragInfo(type: mosaicTabDragPasteboardType, id: today2.id)
+			let newTabIdx = try #require(rootKinds().firstIndex(of: .newTabButton))
+			#expect(page.outlineView(page.outlineView, acceptDrop: today2Drag, item: nil, childIndex: newTabIdx + 3))
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today1.id, today2.id])
+
+			// Verify both tab and folder rows are draggable by NSOutlineView and produce drag image components,
+			// and that folder drags keep the hover sidebar open without showing the Favorites empty drop target.
+			let tabNode2 = try node(for: .tab(tab2.id))
+			let tabRow = page.outlineView.row(forItem: tabNode2)
+			let folderRow = page.outlineView.row(forItem: collapsedNodeB)
+			#expect(page.outlineView.canDragRows(with: IndexSet(integer: tabRow), at: page.outlineView.rect(ofRow: tabRow).origin))
+			#expect(page.outlineView.canDragRows(with: IndexSet(integer: folderRow), at: page.outlineView.rect(ofRow: folderRow).origin))
+			let tabCell = try #require(page.outlineView.view(atColumn: 0, row: tabRow, makeIfNecessary: true) as? SidebarTabCellView)
+			let folderCell = try #require(page.outlineView.view(atColumn: 0, row: folderRow, makeIfNecessary: true) as? SidebarFolderCellView)
+			#expect(!tabCell.draggingImageComponents.isEmpty)
+			#expect(!folderCell.draggingImageComponents.isEmpty)
+
+			#expect(page.favoritesGrid.isHidden)
+			page.beginOutlineDrag(forItems: [collapsedNodeB])
+			#expect(page.isDraggingOutlineItem && sidebar.preventsHoverSidebarCollapse)
+			#expect(page.favoritesGrid.isHidden)
+			page.endOutlineDrag()
+			#expect(!page.isDraggingOutlineItem && !sidebar.preventsHoverSidebarCollapse)
+
+			page.beginOutlineDrag(forItems: [tabNode2])
+			#expect(page.isDraggingOutlineItem && sidebar.preventsHoverSidebarCollapse)
+			#expect(!page.favoritesGrid.isHidden)
+			page.endOutlineDrag()
+			#expect(!page.isDraggingOutlineItem && page.favoritesGrid.isHidden)
+		}
 	}
+}
+
+@MainActor
+private final class MockDraggingInfo: NSObject, @MainActor NSDraggingInfo {
+	let draggingPasteboard: NSPasteboard
+	init(pasteboard: NSPasteboard) { self.draggingPasteboard = pasteboard }
+	var draggingDestinationWindow: NSWindow? { nil }
+	var draggingSourceOperationMask: NSDragOperation { .move }
+	var draggingLocation: NSPoint { .zero }
+	var draggedImageLocation: NSPoint { .zero }
+	var draggedImage: NSImage? { nil }
+	var draggingSource: Any? { nil }
+	var draggingSequenceNumber: Int { 0 }
+	func slideDraggedImage(to _: NSPoint) {}
+	var draggingFormation: NSDraggingFormation { get { .default } set {} }
+	var animatesToDestination: Bool { get { false } set {} }
+	var numberOfValidItemsForDrop: Int { get { 1 } set {} }
+	func enumerateDraggingItems(options _: NSDraggingItemEnumerationOptions, for _: NSView?, classes _: [AnyClass], searchOptions _: [NSPasteboard.ReadingOptionKey: Any], using _: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+	var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+	func resetSpringLoading() {}
 }
 
 private extension NSView {

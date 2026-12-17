@@ -2,6 +2,7 @@ import AppKit
 import SnapKit
 
 let mosaicTabDragPasteboardType = NSPasteboard.PasteboardType("build.miguel.Mosaic.tabID")
+let mosaicFolderDragPasteboardType = NSPasteboard.PasteboardType("build.miguel.Mosaic.folderID")
 
 @MainActor
 final class SidebarNode: NSObject {
@@ -109,6 +110,30 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		let folderStates: [UUID: Bool]
 	}
 
+	private enum DragItem {
+		case tab(UUID)
+		case folder(UUID)
+
+		init?(pasteboard: NSPasteboard) {
+			if let id = pasteboard.string(forType: mosaicTabDragPasteboardType).flatMap(UUID.init(uuidString:)) {
+				self = .tab(id)
+			} else if let id = pasteboard.string(forType: mosaicFolderDragPasteboardType).flatMap(UUID.init(uuidString:)) {
+				self = .folder(id)
+			} else {
+				return nil
+			}
+		}
+
+		var id: UUID {
+			switch self { case let .tab(id), let .folder(id): id }
+		}
+	}
+
+	private enum DropTarget {
+		case pinned(DragItem, folderID: UUID?, gapIndex: Int?)
+		case today(tabID: UUID, gapIndex: Int)
+	}
+
 	private var rootNodes: [SidebarNode] = []
 	private var folderChildNodes: [UUID: [SidebarNode]] = [:]
 	private var nodeCache: [SidebarNode.Kind: SidebarNode] = [:]
@@ -117,7 +142,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	private var hasPinnedAbove = false
 	private(set) var palette: SpacePalette = .default
 	private var isReloadingOutline = false
-	private(set) var isDraggingTab = false
+	private(set) var isDraggingOutlineItem = false
 	private var selectionOverride: SelectionOverride = .live
 	private var renderedActiveTabID: UUID?
 	private var renderedTheme: SpaceTheme?
@@ -138,7 +163,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		sidebar?.updateBottomBarDivider(for: self)
 	}
 
-	private var isTransitioning: Bool {
+	var isTransitioning: Bool {
 		selectionOverride != .live
 	}
 
@@ -430,7 +455,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		guard let space = resolveSpace(space) else { return }
 		renderedActiveTabID = effectiveActiveTabID
 		let activeAncestors: Set<UUID> = effectiveActiveTabID.flatMap { store.tabs[id: $0] }
-			.flatMap { $0.spaceID == space.id && $0.kind == .pinned ? Set(folderAncestors(of: $0.folderID)) : nil } ?? []
+			.flatMap { $0.spaceID == space.id && $0.kind == .pinned ? Set(store.folderAncestors(of: $0.folderID)) : nil } ?? []
 		let oldStructure = lastOutlineStructure
 		let structure = buildOutlineNodes(for: space.id, activeAncestors: activeAncestors)
 		isReloadingOutline = true
@@ -684,7 +709,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 				cell.configure(tab: tab, runtime: store.runtimeState(for: tabID), isSelected: tabID == activeID, palette: palette, isPrivate: store.isPrivate, peekIndicator: peeks[tabID])
 			case let .folder(folderID):
 				guard let folder = store.folders[id: folderID], let cell = cell as? SidebarFolderCellView else { return }
-				cell.configure(symbol: folder.isExpanded ? "folder.fill" : "folder", title: folder.name, textColor: palette.primaryText, iconColor: palette.secondaryText, hoverFill: palette.hoverFill, weight: .semibold, iconPointSize: 16.5)
+				cell.configure(symbol: folder.isExpanded ? "folder.fill" : "folder", title: folder.name, palette: palette, prominent: true)
 			case .divider:
 				(cell as? SidebarDividerCellView)?.configure(
 					palette: palette,
@@ -692,7 +717,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 					isSidebarHovered: !isTransitioning && (sidebar?.isSidebarHovered ?? false)
 				)
 			case .newTabButton:
-				(cell as? SidebarFolderCellView)?.configure(symbol: "plus", title: "New tab", textColor: palette.secondaryText, iconColor: palette.secondaryText, hoverFill: palette.hoverFill, weight: .medium, iconPointSize: 14)
+				(cell as? SidebarFolderCellView)?.configure(symbol: "plus", title: "New tab", palette: palette, prominent: false)
 		}
 	}
 
@@ -742,20 +767,23 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		syncBottomOverflow()
 	}
 
-	func folderAncestors(of startID: UUID?) -> [UUID] {
-		var result: [UUID] = [], seen: Set<UUID> = [], cursor = startID
-		while let id = cursor, seen.insert(id).inserted {
-			result.append(id); cursor = store.folders[id: id]?.parentFolderID
-		}
-		return result
-	}
-
 	private func buildOutlineNodes(for spaceID: UUID, activeAncestors: Set<UUID>) -> OutlineStructure {
 		var roots: [SidebarNode] = [], children: [UUID: [SidebarNode]] = [:], activeKinds: Set<SidebarNode.Kind> = []
 		var childKinds: [UUID: [SidebarNode.Kind]] = [:], folderStates: [UUID: Bool] = [:]
 		func node(_ kind: SidebarNode.Kind) -> SidebarNode {
 			activeKinds.insert(kind)
 			return nodeCache[kind] ?? { let n = SidebarNode(kind); nodeCache[kind] = n; return n }()
+		}
+		func populatePinned(in folderID: UUID?) -> [SidebarNode] {
+			store.pinnedItems(in: spaceID, folderID: folderID).map { item in
+				switch item {
+					case let .folder(folder):
+						populateFolder(folder)
+						return node(.folder(folder.id))
+					case let .tab(tab):
+						return node(.tab(tab.id))
+				}
+			}
 		}
 		func populateFolder(_ folder: Folder) {
 			folderStates[folder.id] = folder.isExpanded
@@ -765,13 +793,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 				childKinds[folder.id] = list.map(\.kind)
 				return
 			}
-			var list: [SidebarNode] = []
-			for sub in store.childFolders(of: folder.id) {
-				list.append(node(.folder(sub.id))); populateFolder(sub)
-			}
-			for tab in store.pinnedTabs(in: spaceID, folderID: folder.id) {
-				list.append(node(.tab(tab.id)))
-			}
+			let list = populatePinned(in: folder.id)
 			children[folder.id] = list
 			childKinds[folder.id] = list.map(\.kind)
 		}
@@ -781,12 +803,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 				roots.append(node(.tab(id)))
 			}
 		} else {
-			for folder in store.rootFolders(in: spaceID) {
-				roots.append(node(.folder(folder.id))); populateFolder(folder)
-			}
-			for tab in store.pinnedTabs(in: spaceID, folderID: nil) {
-				roots.append(node(.tab(tab.id)))
-			}
+			roots = populatePinned(in: nil)
 		}
 		let today = store.todayTabs(in: spaceID)
 		hasPinnedAbove = !roots.isEmpty
@@ -890,7 +907,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		outlineView.dataSource = self; outlineView.delegate = self
 		outlineView.target = self; outlineView.action = #selector(outlineClicked(_:))
 		outlineView.contextMenuProvider = { [weak self] in self?.makeOutlineContextMenu(forRow: $0) }
-		outlineView.registerForDraggedTypes([mosaicTabDragPasteboardType])
+		outlineView.registerForDraggedTypes([mosaicTabDragPasteboardType, mosaicFolderDragPasteboardType])
 		outlineView.setDraggingSourceOperationMask(.move, forLocal: true)
 
 		scrollView.drawsBackground = false; scrollView.hasVerticalScroller = true; scrollView.hasHorizontalScroller = false
@@ -1004,55 +1021,112 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	}
 
 	func outlineView(_: NSOutlineView, pasteboardWriterForItem item: Any) -> (any NSPasteboardWriting)? {
-		guard let node = item as? SidebarNode, case let .tab(tabID) = node.kind else { return nil }
+		guard let kind = (item as? SidebarNode)?.kind else { return nil }
+		let payload: (UUID, NSPasteboard.PasteboardType)? = switch kind {
+			case let .tab(id): (id, mosaicTabDragPasteboardType)
+			case let .folder(id) where !store.isPrivate: (id, mosaicFolderDragPasteboardType)
+			default: nil
+		}
+		guard let (id, type) = payload else { return nil }
 		let pb = NSPasteboardItem()
-		pb.setString(tabID.uuidString, forType: mosaicTabDragPasteboardType)
+		pb.setString(id.uuidString, forType: type)
 		return pb
 	}
 
-	func outlineView(_: NSOutlineView, draggingSession _: NSDraggingSession, willBeginAt _: NSPoint, forItems _: [Any]) {
-		isDraggingTab = true
-		if !store.isPrivate {
-			favoritesGrid.setDragActive(true, palette: palette); contentTopConstraint?.update(offset: contentTopOffset)
-		}
+	func outlineView(_: NSOutlineView, draggingSession _: NSDraggingSession, willBeginAt _: NSPoint, forItems items: [Any]) {
+		beginOutlineDrag(forItems: items)
 	}
 
 	func outlineView(_: NSOutlineView, draggingSession _: NSDraggingSession, endedAt _: NSPoint, operation _: NSDragOperation) {
-		isDraggingTab = false
+		endOutlineDrag()
+	}
+
+	func beginOutlineDrag(forItems items: [Any]) {
+		isDraggingOutlineItem = true
+		let isTab = items.contains { if case .tab = ($0 as? SidebarNode)?.kind { true } else { false } }
+		if isTab, !store.isPrivate {
+			favoritesGrid.setDragActive(true, palette: palette)
+			contentTopConstraint?.update(offset: contentTopOffset)
+		}
+	}
+
+	func endOutlineDrag() {
+		isDraggingOutlineItem = false
 		if !store.isPrivate {
-			favoritesGrid.setDragActive(false, palette: palette); contentTopConstraint?.update(offset: contentTopOffset)
+			favoritesGrid.setDragActive(false, palette: palette)
+			contentTopConstraint?.update(offset: contentTopOffset)
 		}
 		sidebar?.host?.transientSidebarUIDidDismiss()
 	}
 
-	func outlineView(_: NSOutlineView, validateDrop info: any NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
-		guard info.draggingPasteboard.string(forType: mosaicTabDragPasteboardType) != nil else { return [] }
-		if let node = item as? SidebarNode {
-			if case .folder = node.kind {
-				return .move
-			}; return []
+	private func resolveDrop(
+		_ info: any NSDraggingInfo,
+		item: Any?,
+		childIndex index: Int,
+		retarget outlineView: NSOutlineView? = nil
+	) -> DropTarget? {
+		guard let dragged = DragItem(pasteboard: info.draggingPasteboard) else { return nil }
+		switch dragged {
+			case let .tab(id): guard store.tabs[id: id] != nil else { return nil }
+			case let .folder(id): guard store.canMoveFolder(id, toParent: nil, in: spaceID) else { return nil }
 		}
-		return index == NSOutlineViewDropOnItemIndex ? [] : .move
+
+		if let node = item as? SidebarNode {
+			guard !store.isPrivate,
+			      case let .folder(folderID) = node.kind,
+			      let folder = store.folders[id: folderID],
+			      folder.spaceID == spaceID else { return nil }
+			if case let .folder(draggedID) = dragged, !store.canMoveFolder(draggedID, toParent: folderID, in: spaceID) {
+				return nil
+			}
+			let isDropOn = index == NSOutlineViewDropOnItemIndex || !folder.isExpanded
+			if !folder.isExpanded, index != NSOutlineViewDropOnItemIndex {
+				outlineView?.setDropItem(node, dropChildIndex: NSOutlineViewDropOnItemIndex)
+			}
+			return .pinned(dragged, folderID: folderID, gapIndex: isDropOn ? nil : index)
+		}
+
+		guard index != NSOutlineViewDropOnItemIndex else { return nil }
+		let newTabIdx = rootNodes.firstIndex { $0.kind == .newTabButton } ?? rootNodes.count
+		let pinnedBoundary = hasTodayTabs ? newTabIdx - 1 : newTabIdx
+		if !store.isPrivate, index <= pinnedBoundary {
+			return .pinned(dragged, folderID: nil, gapIndex: index)
+		}
+		guard case let .tab(tabID) = dragged else { return nil }
+		if (store.isPrivate && index <= newTabIdx) || (hasTodayTabs && index == newTabIdx) {
+			outlineView?.setDropItem(nil, dropChildIndex: newTabIdx + 1)
+		}
+		return .today(tabID: tabID, gapIndex: max(0, index - (newTabIdx + 1)))
+	}
+
+	func outlineView(_ outlineView: NSOutlineView, validateDrop info: any NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
+		resolveDrop(info, item: item, childIndex: index, retarget: outlineView) != nil ? .move : []
 	}
 
 	func outlineView(_: NSOutlineView, acceptDrop info: any NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
-		guard let raw = info.draggingPasteboard.string(forType: mosaicTabDragPasteboardType),
-		      let tabID = UUID(uuidString: raw) else { return false }
-		if let node = item as? SidebarNode, case let .folder(folderID) = node.kind {
-			let idx = index == NSOutlineViewDropOnItemIndex ? 0 : max(0, index - store.childFolders(of: folderID).count)
-			store.moveTab(tabID, toKind: .pinned, spaceID: spaceID, folderID: folderID, at: idx)
-			return true
+		guard let target = resolveDrop(info, item: item, childIndex: index) else { return false }
+		func destIndex(for id: UUID, gap: Int, in ids: [UUID]) -> Int {
+			let clamped = max(0, min(gap, ids.count))
+			return ids.firstIndex(of: id).map { $0 < clamped ? clamped - 1 : clamped } ?? clamped
 		}
-		let newTabIdx = rootNodes.firstIndex { $0.kind == .newTabButton } ?? rootNodes.count
-		if !store.isPrivate, index <= (hasTodayTabs ? newTabIdx - 1 : newTabIdx) {
-			if store.spaces[id: spaceID]?.isPinnedExpanded == false {
-				store.setPinnedExpanded(true, for: spaceID)
-				updateSpaceHeaderAppearance()
-			}
-			store.moveTab(tabID, toKind: .pinned, spaceID: spaceID, folderID: nil, at: max(0, index - store.rootFolders(in: spaceID).count))
-		} else {
-			store.moveTab(tabID, toKind: .today, spaceID: spaceID, folderID: nil, at: max(0, index - (newTabIdx + 1)))
+		switch target {
+			case let .pinned(dragged, folderID, gapIndex):
+				let wasCollapsedRoot = folderID == nil && store.spaces[id: spaceID]?.isPinnedExpanded == false
+				if wasCollapsedRoot {
+					store.setPinnedExpanded(true, for: spaceID)
+					updateSpaceHeaderAppearance()
+				}
+				let siblingIDs = store.pinnedItems(in: spaceID, folderID: folderID).map(\.id)
+				let dest = gapIndex.map { wasCollapsedRoot ? ($0 == 0 ? 0 : siblingIDs.count) : destIndex(for: dragged.id, gap: $0, in: siblingIDs) } ?? 0
+				switch dragged {
+					case let .tab(id): store.moveTab(id, toKind: .pinned, spaceID: spaceID, folderID: folderID, at: dest)
+					case let .folder(id): _ = store.moveFolder(id, parentFolderID: folderID, at: dest)
+				}
+			case let .today(tabID, gapIndex):
+				let dest = destIndex(for: tabID, gap: gapIndex, in: store.todayTabs(in: spaceID).map(\.id))
+				store.moveTab(tabID, toKind: .today, spaceID: spaceID, folderID: nil, at: dest)
 		}
+		reloadOutline(animated: false)
 		return true
 	}
 

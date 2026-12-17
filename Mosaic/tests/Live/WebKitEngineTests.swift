@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import WebKit
 import Testing
 import WebKitSPI
@@ -6,7 +7,7 @@ import Foundation
 @testable import Mosaic
 
 extension LiveSuite {
-	@Suite("WebKit Engine SPI")
+	@Suite("WebKit Engine SPI", .serialized)
 	@MainActor
 	struct WebKitEngineTests {
 		@Test func `Live WKWebView supports audio muting and immediate close`() async throws {
@@ -71,6 +72,102 @@ extension LiveSuite {
 			let rep = try #require(snap.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
 			let pixel = try #require(rep.colorAt(x: rep.pixelsWide - 10, y: rep.pixelsHigh - 10)?.usingColorSpace(.sRGB))
 			#expect(pixel.redComponent > 0.95 && pixel.greenComponent > 0.95 && pixel.blueComponent > 0.95)
+		}
+
+		@Test func `Websites follow system appearance regardless of light or dark space theme`() async throws {
+			let originalAppearance = NSApplication.shared.appearance
+			defer { NSApplication.shared.appearance = originalAppearance }
+
+			NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+			let store = BrowserStore()
+			let space = try #require(store.activeSpace)
+			let lightTheme = SpaceTheme.presetPages[0].presets[0] // Cream (#F2EAE4)
+			let darkTheme = SpaceTheme.default // Charcoal (#1A1A1A)
+			#expect(!lightTheme.isDark && darkTheme.isDark)
+			store.updateSpace(space.id, theme: lightTheme)
+
+			try await withMainWindow(store: store) { controller, _, window in
+				#expect(await eventually { window.trafficLightButtons.allSatisfy { $0.appearance?.name == .aqua } })
+
+				let blankURL = try #require(URL(string: "about:blank"))
+				let opened = try #require(controller.openTab(url: blankURL, select: true))
+				let webView = opened.session.webView
+				await webView.waitUntilLoaded()
+				webView.setWindowOcclusionDetectionEnabled(false)
+				try await webView.loadHTMLAndWait(
+					"""
+					<!doctype html><html><head>
+					<meta name="color-scheme" content="light dark">
+					<style>
+					body { color: rgb(10, 10, 10); }
+					@media (prefers-color-scheme: dark) { body { color: rgb(240, 240, 240); } }
+					</style>
+					</head><body>
+					<script>
+					window.__schemeChanges = [];
+					window.__mq = window.matchMedia('(prefers-color-scheme: dark)');
+					window.__mq.addEventListener('change', (e) => {
+						window.__schemeChanges.push(e.matches);
+					});
+					</script></body></html>
+					""",
+					baseURL: #require(URL(string: "https://example.com/"))
+				)
+
+				// Light space theme with Dark system preference -> window inherits system appearance, website stays dark, traffic lights match space theme.
+				#expect(window.appearance == nil)
+				#expect(window.trafficLightButtons.allSatisfy { $0.appearance?.name == .aqua })
+				#expect(webView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+				#expect(try await webView.js("window.matchMedia('(prefers-color-scheme: dark)').matches") as Bool? == true)
+				#expect(try await webView.js("getComputedStyle(document.body).color") as String? == "rgb(240, 240, 240)")
+
+				// Switching system preference to Light updates the live website while traffic lights keep the light space theme.
+				NSApplication.shared.appearance = NSAppearance(named: .aqua)
+				#expect(await eventually {
+					(try? await webView.js("window.matchMedia('(prefers-color-scheme: dark)').matches")) as Bool? == false
+				})
+				#expect(try await webView.js("getComputedStyle(document.body).color") as String? == "rgb(10, 10, 10)")
+				#expect(await eventually {
+					(try? await webView.js("JSON.stringify(window.__schemeChanges)")) as String? == "[false]"
+				})
+
+				// Switching the space to a Dark theme updates traffic lights to dark while the website stays light.
+				store.updateSpace(space.id, theme: darkTheme)
+				#expect(await eventually { window.trafficLightButtons.allSatisfy { $0.appearance?.name == .darkAqua } })
+				#expect(window.appearance == nil)
+				#expect(webView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua)
+				#expect(try await webView.js("window.matchMedia('(prefers-color-scheme: dark)').matches") as Bool? == false)
+				#expect(try await webView.js("getComputedStyle(document.body).color") as String? == "rgb(10, 10, 10)")
+
+				// Switching system preference back to Dark updates the live website again.
+				NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+				#expect(await eventually {
+					(try? await webView.js("window.matchMedia('(prefers-color-scheme: dark)').matches")) as Bool? == true
+				})
+				#expect(try await webView.js("getComputedStyle(document.body).color") as String? == "rgb(240, 240, 240)")
+				#expect(await eventually {
+					(try? await webView.js("JSON.stringify(window.__schemeChanges)")) as String? == "[false,true]"
+				})
+
+				// Extension sidebar panel and extension popup anchor also follow system appearance in a light space.
+				store.updateSpace(space.id, theme: lightTheme)
+				#expect(await eventually { window.trafficLightButtons.allSatisfy { $0.appearance?.name == .aqua } })
+				#expect(controller.extensionSidebarPanel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+				#expect(controller.sidebarController.extensionAnchorView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+
+				// Peek web view opened in a light space also follows system appearance.
+				controller.presentPeek(url: blankURL, profileID: space.profileID, sourceTabID: opened.tab.id)
+				let peekWebView = try #require(controller.activeTargetWebView)
+				#expect(peekWebView !== webView)
+				#expect(peekWebView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+
+				// Mosaic Lite window targeting a light space also keeps its web view on system appearance.
+				let lite = MosaicLiteWindowController(store: store, initialURL: URL(string: "about:blank"), runtime: controller.pool.runtime)
+				defer { lite.close() }
+				#expect(lite.window?.appearance == nil)
+				#expect(lite.window?.trafficLightButtons.allSatisfy { $0.appearance?.name == .aqua } == true)
+				#expect(lite.webView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+			}
 		}
 
 		@Test func `Disabling window occlusion detection keeps an occluded MosaicWebView visible`() async throws {
@@ -263,6 +360,61 @@ extension LiveSuite {
 			#expect(try await webView.js("document.getElementById('snippet').textContent") as String? == "const untouched = 123;")
 			let htmlLang: String? = try await webView.js("document.documentElement.lang")
 			#expect(htmlLang?.lowercased().hasPrefix("en") == true)
+		}
+
+		@Test func `Outline tab and folder drags render a translucent Space-themed pill`() throws {
+			let store = BrowserStore()
+			let spaceID = try #require(store.activeSpaceID)
+			store.updateSpace(spaceID, theme: SpaceTheme(id: "slate", name: "Slate", tintHex: "#666789"))
+			let folder = try #require(store.createFolder(name: "Docs", in: spaceID))
+			let tabURL = try #require(URL(string: "https://example.com"))
+			let tab = try #require(store.openTab(url: tabURL, kind: .pinned, in: spaceID, select: true))
+
+			let sidebar = SidebarViewController(store: store, adblockManager: AdblockManager())
+			let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 260, height: 480), styleMask: [.titled], backing: .buffered, defer: false)
+			window.isReleasedWhenClosed = false
+			window.contentViewController = sidebar
+			sidebar.view.frame = NSRect(x: 0, y: 0, width: 260, height: 480)
+			sidebar.view.layoutSubtreeIfNeeded()
+			defer { window.close() }
+
+			func findSpacePage(in view: NSView) -> SpacePageView? {
+				(view as? SpacePageView) ?? view.subviews.lazy.compactMap(findSpacePage(in:)).first
+			}
+			let page = try #require(findSpacePage(in: sidebar.view))
+			page.reloadContent()
+			page.layoutSubtreeIfNeeded()
+
+			let outline = page.outlineView
+			let tabRow = try #require((0..<outline.numberOfRows).first { (outline.item(atRow: $0) as? SidebarNode)?.kind == .tab(tab.id) })
+			let folderRow = try #require((0..<outline.numberOfRows).first { (outline.item(atRow: $0) as? SidebarNode)?.kind == .folder(folder.id) })
+			let tabCell = try #require(outline.view(atColumn: 0, row: tabRow, makeIfNecessary: true) as? SidebarTabCellView)
+			let folderCell = try #require(outline.view(atColumn: 0, row: folderRow, makeIfNecessary: true) as? SidebarFolderCellView)
+
+			for cell in [tabCell as HoverTableCellView, folderCell] {
+				let cellLayer = try #require(cell.layer)
+				let savedBg = cellLayer.backgroundColor
+				let savedBorderColor = cellLayer.borderColor
+				let savedBorder = cellLayer.borderWidth
+				let savedShadowOpacity = cellLayer.shadowOpacity
+
+				let comps = cell.draggingImageComponents
+				#expect(comps.count == 1)
+				let comp = try #require(comps.first)
+				#expect(comp.frame == cell.bounds)
+				let image = try #require(comp.contents as? NSImage)
+				let rep = try #require(image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
+				// Rounded corners remain transparent; interior is translucent and Slate-tinted (blue > red).
+				#expect(rep.colorAt(x: 0, y: 0)?.alphaComponent == 0)
+				let fill = try #require(rep.colorAt(x: rep.pixelsWide - 20, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+				#expect(fill.alphaComponent > 0.6 && fill.alphaComponent < 0.9)
+				#expect(fill.blueComponent > fill.redComponent + 0.05)
+
+				#expect(cellLayer.backgroundColor == savedBg)
+				#expect(cellLayer.borderColor == savedBorderColor)
+				#expect(cellLayer.borderWidth == savedBorder)
+				#expect(cellLayer.shadowOpacity == savedShadowOpacity)
+			}
 		}
 	}
 }
