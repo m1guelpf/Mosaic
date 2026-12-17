@@ -93,7 +93,6 @@ final class AppSession {
 		isStarted = true
 		runtime.warmInitialProcess()
 		adblockManager.start()
-		extensionManager.start()
 		if mcpEnabled {
 			mcpController.start()
 		}
@@ -438,13 +437,32 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 			case .showSettings: session.ensureSettingsWindowController().show()
 			case .importBrowserData: session.showImportWindow()
 			case .checkForUpdates: session.checkForUpdatesManually()
-			case .smartUndo:
-				if let target = NSApp.validatedTarget(forAction: Selector(("undo:"))) {
-					NSApp.sendAction(Selector(("undo:")), to: target, from: sender)
-				} else if keyMainWindowController?.store.undoStack.isEmpty == false {
-					keyMainWindowController?.handleMainAction(.reopenClosedTab)
-				}
+			case .smartUndo: dispatchSmartUndo(isRedo: false, sender: sender)
+			case .smartRedo: dispatchSmartUndo(isRedo: true, sender: sender)
 		}
+	}
+
+	private func dispatchSmartUndo(isRedo: Bool, sender: Any?) {
+		let selector = Selector((isRedo ? "redo:" : "undo:"))
+		if let target = NSApp.validatedTarget(forAction: selector) {
+			NSApp.sendAction(selector, to: target, from: sender)
+		} else {
+			keyMainWindowController?.sidebarController.performBrowserUndo(isRedo: isRedo)
+		}
+	}
+
+	private func validateSmartUndo(isRedo: Bool, menuItem: NSMenuItem) -> Bool {
+		let fallback = isRedo ? "Redo" : "Undo"
+		if NSApp.validatedTarget(forAction: Selector((isRedo ? "redo:" : "undo:"))) != nil {
+			menuItem.title = fallback
+			return true
+		}
+		if let title = keyMainWindowController?.store.undoMenuTitle(isRedo: isRedo) {
+			menuItem.title = title
+			return true
+		}
+		menuItem.title = fallback
+		return false
 	}
 
 	@objc func performMainAction(_ sender: Any?) {
@@ -523,15 +541,8 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 			case AppAction.selector:
 				guard let action = AppAction(sender: menuItem) else { return false }
 				switch action {
-					case .smartUndo:
-						if NSApp.validatedTarget(forAction: Selector(("undo:"))) != nil {
-							menuItem.title = "Undo"; return true
-						}
-						if keyMainWindowController?.store.undoStack.isEmpty == false {
-							menuItem.title = "Undo Close Tab"; return true
-						}
-						menuItem.title = "Undo"
-						return false
+					case .smartUndo: return validateSmartUndo(isRedo: false, menuItem: menuItem)
+					case .smartRedo: return validateSmartUndo(isRedo: true, menuItem: menuItem)
 					case .toggleStayOnTop:
 						menuItem.state = NSApp.keyWindow?.level == .floating ? .on : .off
 						return NSApp.keyWindow != nil

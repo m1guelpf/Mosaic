@@ -47,16 +47,12 @@ extension MainWindowController: ExtensionBrowserHost {
 	}
 
 	func extensionTabIDs(for profileID: UUID) -> [UUID] {
-		store.tabs(for: profileID).map(\.id)
-	}
-
-	func extensionTabIndex(of tabID: UUID, for profileID: UUID) -> Int? {
-		guard store.tabs[id: tabID]?.profileID == profileID else { return nil }
-		return store.tabIndexInProfile(for: tabID)
+		store.tabs(for: profileID).compactMap { pool.webView(for: $0.id) != nil ? $0.id : nil }
 	}
 
 	func extensionActiveTabID(for profileID: UUID) -> UUID? {
-		store.activeTab?.profileID == profileID ? store.activeTabID : nil
+		guard store.activeTab?.profileID == profileID, let id = store.activeTabID, pool.webView(for: id) != nil else { return nil }
+		return id
 	}
 
 	func extensionOpenTab(url: URL?, profileID: UUID, activate: Bool, pinned: Bool) -> UUID? {

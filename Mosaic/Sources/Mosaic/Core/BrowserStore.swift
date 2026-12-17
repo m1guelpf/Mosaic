@@ -10,6 +10,70 @@ enum TabCloseOutcome: Equatable, Sendable {
 	case closed(tabID: UUID, nextActiveTabID: UUID?)
 }
 
+enum TabSlot: Equatable, Sendable {
+	case favorite(Profile.ID)
+	case pinned(Space.ID, Folder.ID?)
+	case today(Space.ID)
+
+	init?(kind: TabKind, profileID: Profile.ID, spaceID: Space.ID?, folderID: Folder.ID?) {
+		switch kind {
+			case .favorite: self = .favorite(profileID)
+			case .pinned: guard let spaceID else { return nil }; self = .pinned(spaceID, folderID)
+			case .today: guard let spaceID else { return nil }; self = .today(spaceID)
+			case .agent: return nil
+		}
+	}
+
+	var spaceID: Space.ID? {
+		if case let .pinned(s, _) = self { s } else if case let .today(s) = self { s } else { nil }
+	}
+
+	@MainActor
+	func isValid(in store: BrowserStore, for profileID: Profile.ID? = nil) -> Bool {
+		switch self {
+			case let .favorite(pid): store.profiles[id: pid] != nil && (profileID == nil || pid == profileID)
+			case let .pinned(sid, fid):
+				store.spaces[id: sid].map { profileID == nil || $0.profileID == profileID } == true
+					&& (fid.map { store.folders[id: $0]?.spaceID == sid } ?? true)
+			case let .today(sid): store.spaces[id: sid].map { profileID == nil || $0.profileID == profileID } == true
+		}
+	}
+
+	func apply(to tab: inout TabRecord, pinnedURL: String? = nil) {
+		switch self {
+			case .favorite:
+				tab.kind = .favorite; tab.spaceID = nil; tab.folderID = nil
+				tab.pinnedURL = pinnedURL ?? tab.pinnedURL ?? tab.url
+			case let .pinned(spaceID, folderID):
+				tab.kind = .pinned; tab.spaceID = spaceID; tab.folderID = folderID
+				tab.pinnedURL = pinnedURL ?? tab.pinnedURL ?? tab.url
+			case let .today(spaceID):
+				tab.kind = .today; tab.spaceID = spaceID; tab.folderID = nil; tab.pinnedURL = nil
+		}
+	}
+}
+
+extension TabRecord {
+	var slot: TabSlot? {
+		TabSlot(kind: kind, profileID: profileID, spaceID: spaceID, folderID: folderID)
+	}
+}
+
+enum BrowserUndoAction: Equatable, Sendable {
+	case restoreTabs([TabRecord], activeTabID: TabRecord.ID? = nil)
+	case closeTabs([TabRecord.ID])
+	case moveFolder(id: Folder.ID, parentFolderID: Folder.ID?, index: Int)
+	case moveTab(id: TabRecord.ID, slot: TabSlot, index: Int, pinnedURL: String? = nil)
+
+	func menuTitle(isRedo: Bool) -> String {
+		let verb = isRedo ? "Redo" : "Undo"
+		return switch self {
+			case .restoreTabs, .closeTabs: "\(verb) Close Tab"
+			case .moveFolder, .moveTab: "\(verb) Reorder"
+		}
+	}
+}
+
 enum PinnedSidebarItem: Equatable, Hashable, Sendable, Identifiable {
 	case folder(Folder)
 	case tab(TabRecord)
@@ -53,7 +117,6 @@ final class BrowserStore {
 		var todayBySpace: [Space.ID: [TabRecord]] = [:]
 		var agentTabs: [TabRecord] = []
 		var tabsByProfile: [Profile.ID: [TabRecord]] = [:]
-		var profileTabIndices: [TabRecord.ID: Int] = [:]
 	}
 
 	private struct FolderIndex {
@@ -97,7 +160,28 @@ final class BrowserStore {
 	private(set) var tabRowIndicators: [UUID: TabRowIndicator] = [:]
 	private(set) var agentActivities: [UUID: AgentTabActivity] = [:]
 	private(set) var primaryNowPlaying: NowPlayingTrack?
-	var undoStack: [[TabRecord]] = []
+	@ObservationIgnored var undoActions: [BrowserUndoAction] = []
+	@ObservationIgnored var redoActions: [BrowserUndoAction] = []
+
+	var hasClosedTabsToUndo: Bool {
+		undoActions.contains { if case .restoreTabs = $0 { canApply($0) } else { false } }
+	}
+
+	func undoMenuTitle(isRedo: Bool) -> String? {
+		(isRedo ? redoActions : undoActions).last(where: canApply)?.menuTitle(isRedo: isRedo)
+	}
+
+	static func appendCapped(_ action: BrowserUndoAction, to stack: inout [BrowserUndoAction]) {
+		stack.append(action)
+		if stack.count > 40 {
+			stack.removeFirst(stack.count - 40)
+		}
+	}
+
+	func pushUndo(_ action: BrowserUndoAction) {
+		Self.appendCapped(action, to: &undoActions)
+		redoActions.removeAll()
+	}
 
 	@ObservationIgnored private var tabIndex: TabIndex?
 	@ObservationIgnored private var folderIndex: FolderIndex?
@@ -291,7 +375,6 @@ final class BrowserStore {
 		}
 		var index = TabIndex()
 		for tab in currentTabs {
-			index.profileTabIndices[tab.id] = index.tabsByProfile[tab.profileID]?.count ?? 0
 			index.tabsByProfile[tab.profileID, default: []].append(tab)
 			switch tab.kind {
 				case .favorite: index.favoritesByProfile[tab.profileID, default: []].append(tab)
@@ -327,10 +410,6 @@ final class BrowserStore {
 
 	func tabs(for profileID: Profile.ID) -> [TabRecord] {
 		currentTabIndex().tabsByProfile[profileID] ?? []
-	}
-
-	func tabIndexInProfile(for tabID: TabRecord.ID) -> Int? {
-		currentTabIndex().profileTabIndices[tabID]
 	}
 
 	func favorites(for profileID: Profile.ID) -> [TabRecord] {
@@ -522,7 +601,7 @@ final class BrowserStore {
 	func deleteProfile(_ profileID: Profile.ID) -> Bool {
 		guard canDeleteProfile(profileID) else { return false }
 		let removedTabs = tabs.elements.filter { $0.profileID == profileID }.map { ($0.id, profileID) }
-		evictTabs(removedTabs, pruneUndo: { $0.profileID == profileID }) {
+		evictTabs(removedTabs) {
 			profiles.remove(id: profileID)
 			tabs.removeAll { $0.profileID == profileID }
 			siteSettings.removeAll { $0.id.profileID == profileID }
@@ -580,19 +659,20 @@ final class BrowserStore {
 				space.activeTabID = nil
 			}
 		}
-		let migrated = profileChanged ? tabs.elements.filter { $0.spaceID == spaceID }.map { ($0.id, oldProfileID) } : []
-		evictTabs(migrated) {
-			spaces[id: spaceID] = space
-			if profileChanged {
+		if profileChanged {
+			let migrated = tabs.elements.filter { $0.spaceID == spaceID }.map { ($0.id, oldProfileID) }
+			evictTabs(migrated) {
+				spaces[id: spaceID] = space
 				for i in tabs.indices where tabs[i].spaceID == spaceID {
 					tabs[i].profileID = space.profileID
 				}
-			}
-		} dbWrites: { db in
-			try Space.upsert { space }.execute(db)
-			if profileChanged {
+			} dbWrites: { db in
+				try Space.upsert { space }.execute(db)
 				try TabRecord.where { $0.spaceID.eq(spaceID) }.update { $0.profileID = space.profileID }.execute(db)
 			}
+		} else {
+			spaces[id: spaceID] = space
+			writeDB { try Space.upsert { space }.execute($0) }
 		}
 	}
 
@@ -632,7 +712,7 @@ final class BrowserStore {
 	func deleteSpace(_ spaceID: Space.ID) {
 		guard spaces.count > 1, spaces[id: spaceID] != nil else { return }
 		let removedTabs = tabs.elements.filter { $0.spaceID == spaceID }.map { ($0.id, $0.profileID) }
-		evictTabs(removedTabs, pruneUndo: { $0.spaceID == spaceID }) {
+		evictTabs(removedTabs) {
 			spaces.remove(id: spaceID)
 			folders.removeAll { $0.spaceID == spaceID }
 			tabs.removeAll { $0.spaceID == spaceID }
@@ -733,17 +813,31 @@ final class BrowserStore {
 		}
 	}
 
+	func pruneHistory(evictedTabIDs: Set<TabRecord.ID> = []) {
+		let isDead: (BrowserUndoAction) -> Bool = { action in
+			switch action {
+				case let .restoreTabs(batch, _):
+					!batch.contains { $0.spaceID.map { self.spaces[id: $0] != nil } ?? (self.profiles[id: $0.profileID] != nil) }
+				case let .closeTabs(ids):
+					!evictedTabIDs.isEmpty && ids.allSatisfy(evictedTabIDs.contains)
+				case let .moveTab(id, slot, _, _):
+					evictedTabIDs.contains(id) || !slot.isValid(in: self)
+				case let .moveFolder(id, parentID, _):
+					self.folders[id: id] == nil || (parentID.map { self.folders[id: $0] == nil } ?? false)
+			}
+		}
+		undoActions.removeAll(where: isDead)
+		redoActions.removeAll(where: isDead)
+	}
+
 	private func evictTabs(
 		_ invalidated: [(tabID: UUID, profileID: Profile.ID)],
-		pruneUndo: ((TabRecord) -> Bool)? = nil,
 		mutateMemory: () -> Void,
 		dbWrites: (Database) throws -> Void
 	) {
-		if let pruneUndo {
-			undoStack = undoStack.compactMap { let kept = $0.filter { !pruneUndo($0) }; return kept.isEmpty ? nil : kept }
-		}
 		clearTransientState(for: invalidated.map(\.tabID))
 		mutateMemory()
+		pruneHistory(evictedTabIDs: Set(invalidated.map(\.tabID)))
 		writeDB(dbWrites)
 		if let currentSpaceID = activeSpaceID, spaces[id: currentSpaceID] == nil, let first = spaces.first {
 			selectSpace(first.id)
@@ -752,15 +846,6 @@ final class BrowserStore {
 		}
 		if !invalidated.isEmpty {
 			onTabsInvalidated?(invalidated)
-		}
-	}
-
-	func siblings(for kind: TabKind, profileID: Profile.ID, spaceID: Space.ID, folderID: Folder.ID?) -> [TabRecord] {
-		switch kind {
-			case .favorite: favorites(for: profileID)
-			case .pinned: pinnedTabs(in: spaceID, folderID: folderID)
-			case .today: todayTabs(in: spaceID)
-			case .agent: agentTabs
 		}
 	}
 
@@ -844,10 +929,8 @@ final class BrowserStore {
 		let spaceUpdates = spaceActiveTabUpdates(removing: idSet, targetSpaceID: spaceID ?? activeSpaceID, fallback: fallback)
 
 		if shouldPushUndo {
-			undoStack.append(records)
-			if undoStack.count > 40 {
-				undoStack.removeFirst(undoStack.count - 40)
-			}
+			let closedActiveTabID = activeTabID.flatMap { idSet.contains($0) ? $0 : nil }
+			pushUndo(.restoreTabs(records, activeTabID: closedActiveTabID))
 		}
 		clearTransientState(for: ids)
 		tabs.removeAll { idSet.contains($0.id) }

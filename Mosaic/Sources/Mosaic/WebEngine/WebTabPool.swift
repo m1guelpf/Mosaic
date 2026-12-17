@@ -229,7 +229,14 @@ final class WebTabPool {
 			initialHost: initialHost, initialSleepState: initialSleepState
 		)
 		sessions[tabID] = session
+		runtime.extensionManager?.notifyTabOpened(tabID, profileID: profileID)
 		return session
+	}
+
+	private func evictSession(for tabID: UUID) {
+		guard let session = sessions.removeValue(forKey: tabID) else { return }
+		session.tearDown()
+		runtime.extensionManager?.notifyTabClosed(tabID, profileID: session.profileID)
 	}
 
 	func markWarm(_ tabID: UUID, at date: Date = Date()) {
@@ -282,8 +289,7 @@ final class WebTabPool {
 			}
 			return false
 		}
-		sessions.removeValue(forKey: tabID)
-		session.tearDown()
+		evictSession(for: tabID)
 		store?.setSleepState(.hibernated, for: tabID)
 		return true
 	}
@@ -293,7 +299,7 @@ final class WebTabPool {
 			snapshotGenerations[tabID, default: 0] &+= 1
 			snapshotCache.removeObject(forKey: tabID as NSUUID)
 		}
-		sessions.removeValue(forKey: tabID)?.tearDown()
+		evictSession(for: tabID)
 		Task { await persistence.remove(for: tabID, keepSnapshot: keepSnapshot) }
 	}
 

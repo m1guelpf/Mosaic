@@ -27,19 +27,13 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 		webView.displayedURL ?? initialURL
 	}
 
-	private struct ThemeKey: Equatable {
-		let spaceID: UUID?
-		let name: String
-		let theme: SpaceTheme
-		let hasMultipleSpaces: Bool
-	}
-
 	private enum ActivePopoverKind { case extensions, translation }
 
 	private var spacesObservation: ObserveToken?
 	private var extensionsObservation: ObserveToken?
-	private var lastThemeKey: ThemeKey?
-	private var currentPalette: SpacePalette = .default
+	private var appliedIsDark: Bool?
+	private var lastOpenButtonKey: (name: String, hasMultiple: Bool, isDark: Bool)?
+	private var currentPalette: SpacePalette = .mosaicLite(isDark: true)
 	private var needsInitialCommandBar = false
 	private var activePopover: (popover: NSPopover, kind: ActivePopoverKind)?
 	private var topBarAligner = TrafficLightBarAligner(initialTop: 10, initialLeading: 92)
@@ -94,6 +88,13 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 	}
 
 	private func buildUI() {
+		let effectView = NSVisualEffectView()
+		effectView.blendingMode = .behindWindow
+		effectView.material = .underWindowBackground
+		effectView.state = .followsWindowActiveState
+		window?.contentView = effectView
+		effectView.mountAutoresizing(backgroundView)
+
 		backButton.configureIcon(symbol: "chevron.left", pointSize: 14, weight: .medium, tooltip: "Back (⌘[)", size: 28) { [weak webView] in webView?.goBack() }
 		backButton.pressEffect = .nudgeLeft
 		backButton.isEnabled = false
@@ -181,7 +182,9 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 
 		mountViewport(below: topBarStack.snp.bottom, topOffset: Self.barInset, edgeInset: 0)
 		backgroundView.onLayout = { [weak self] in self?.alignTopBarToTrafficLights() }
-		spacesObservation = observe { [weak self] in self?.applyThemeIfNeeded() }
+		backgroundView.onAppearanceChanged = { [weak self] in self?.applyAppearanceTheme() }
+		applyAppearanceTheme()
+		spacesObservation = observe { [weak self] in self?.updateOpenInSpaceButton() }
 		extensionsObservation = observe { [weak self] in
 			guard let self else { return }
 			_ = self.webDelegate.runtime.extensionManager?.pinnedActionRevision
@@ -210,14 +213,14 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 			(addressBarLabel, addressLabelCenterYConstraint, active ? Self.urlLoadingShiftUp : 0),
 			(loadingIndicator, loadingIndicatorCenterYConstraint, active ? Self.indicatorLoadingShiftDown : 0),
 		]
-		let oldMidY = items.map { $0.view.frame.midY + (($0.view.layer?.presentation()?.value(forKeyPath: "transform.translation.y") as? CGFloat) ?? 0) }
+		let oldMidY = items.map { $0.view.frame.midY + ($0.view.layer?.liveTranslation.y ?? 0) }
 		for item in items {
 			item.constraint?.update(offset: item.offset)
 		}
 		addressPill.layoutSubtreeIfNeeded()
 
 		let targetAlpha: CGFloat = active ? 1 : 0
-		guard window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+		guard addressPill.canAnimateMotion else {
 			loadingIndicator.alphaValue = targetAlpha
 			return
 		}
@@ -232,27 +235,18 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 	}
 
 	private func alignTopBarToTrafficLights() {
-		topBarAligner.align(in: backgroundView, barHeight: Self.barHeight, minTop: 8, leadingGap: 13)
+		topBarAligner.align(in: backgroundView, barHeight: Self.barHeight, minTop: 8, leadingGap: 13, fullScreenLeading: Self.barInset)
 	}
 
 	private var targetSpace: Space? {
 		store.resolvedSpace(for: targetSpaceID) ?? store.spaces.first
 	}
 
-	private func applyThemeIfNeeded() {
-		let space = targetSpace
-		if let space, targetSpaceID != space.id {
-			targetSpaceID = space.id
-		}
-		let key = ThemeKey(
-			spaceID: space?.id,
-			name: space?.name ?? "Mosaic",
-			theme: space?.theme ?? .default,
-			hasMultipleSpaces: store.spaces.count > 1
-		)
-		guard lastThemeKey != key else { return }
-		lastThemeKey = key
-		let palette = space.palette
+	private func applyAppearanceTheme() {
+		let isDark = backgroundView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+		guard appliedIsDark != isDark else { return }
+		appliedIsDark = isDark
+		let palette = SpacePalette.mosaicLite(isDark: isDark)
 		currentPalette = palette
 		applyWindowTheme(palette)
 		loadingIndicator.applyPalette(palette)
@@ -263,19 +257,10 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 		updatePinnedExtensions()
 
 		addressPill.baseFill = palette.pillFill
-		addressPill.hoverFill = palette.overlay(dark: 0.085, light: 0.07)
+		addressPill.hoverFill = palette.pillHoverFill
 		addressPill.layer?.borderColor = palette.hairline.cgColor
 		addressBarLabel.applyPalette(palette)
 
-		let attributed = NSMutableAttributedString(
-			string: "Open in ",
-			attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .regular), .foregroundColor: palette.primaryText.withAlphaComponent(0.74)]
-		)
-		attributed.append(NSAttributedString(
-			string: key.name,
-			attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: palette.primaryText]
-		))
-		openTitleLabel.attributedStringValue = attributed
 		openShortcutLabel.textColor = palette.secondaryText
 		openShortcutBadge.layer?.backgroundColor = palette.overlay(dark: 0.09, light: 0.08).cgColor
 
@@ -283,11 +268,33 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 		openSplitPill.layer?.backgroundColor = palette.overlay(dark: 0.09, light: 0.07).cgColor
 		openSplitPill.layer?.borderColor = splitBorder.cgColor
 		openActionSegment.hoverFill = palette.hoverFill
-		openActionSegment.toolTip = "Open in \(key.name) (⌘O)"
 		openSplitDivider.layer?.backgroundColor = splitBorder.cgColor
 
-		openSplitDivider.isHidden = !key.hasMultipleSpaces
-		spaceMenuButton.isHidden = !key.hasMultipleSpaces
+		updateOpenInSpaceButton()
+	}
+
+	private func updateOpenInSpaceButton() {
+		let space = targetSpace
+		if let space, targetSpaceID != space.id {
+			targetSpaceID = space.id
+		}
+		let name = space?.name ?? "Mosaic"
+		let hasMultipleSpaces = store.spaces.count > 1
+		let key = (name, hasMultipleSpaces, currentPalette.isDark)
+		if let last = lastOpenButtonKey, last == key { return }
+		lastOpenButtonKey = key
+		let attributed = NSMutableAttributedString(
+			string: "Open in ",
+			attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .regular), .foregroundColor: currentPalette.primaryText.withAlphaComponent(0.74)]
+		)
+		attributed.append(NSAttributedString(
+			string: name,
+			attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: currentPalette.primaryText]
+		))
+		openTitleLabel.attributedStringValue = attributed
+		openActionSegment.toolTip = "Open in \(name) (⌘O)"
+		openSplitDivider.isHidden = !hasMultipleSpaces
+		spaceMenuButton.isHidden = !hasMultipleSpaces
 	}
 
 	private func updatePinnedExtensions() {

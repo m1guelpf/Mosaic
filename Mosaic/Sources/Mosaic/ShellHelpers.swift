@@ -1,5 +1,6 @@
 import AppKit
 import WebKit
+import WebKitSPI
 import Symbols
 import SnapKit
 import SwiftUI
@@ -79,6 +80,20 @@ extension CALayer {
 	func liveScalar(_ keyPath: String, default fallback: CGFloat = 0) -> CGFloat {
 		let raw = presentation()?.value(forKeyPath: keyPath) ?? value(forKeyPath: keyPath)
 		return (raw as? NSNumber).map { CGFloat($0.doubleValue) } ?? fallback
+	}
+
+	var liveTranslation: CGPoint {
+		let t = (presentation() ?? self).transform
+		return CGPoint(x: t.m41, y: t.m42)
+	}
+
+	func animateSlide(
+		from delta: CGPoint, duration: CFTimeInterval,
+		timing: CAMediaTimingFunction = CAMediaTimingFunction(name: .default),
+		key: String
+	) {
+		guard abs(delta.x) > 0.5 || abs(delta.y) > 0.5 else { return }
+		animate("transform", from: CATransform3DMakeTranslation(delta.x, delta.y, 0), to: CATransform3DIdentity, duration: duration, timing: timing, key: key)
 	}
 
 	func setImmediate(_ keyPath: String, to value: Any, key: String? = nil) {
@@ -1179,7 +1194,7 @@ final class PinnedExtensionsBarView: NSStackView {
 				let menu = NSMenu()
 				menu.addAction("Unpin from Address Bar") { extensionManager?.setPinned(item.id, isPinned: false) }
 				if item.hasOptionsPage {
-					menu.addAction("Options…") { _ = extensionManager?.openOptionsPage(for: item.id) }
+					menu.addAction("Options…") { Task { await extensionManager?.openOptionsPage(for: item.id) } }
 				}
 				if item.hasSidebar, let onOpenSidebar {
 					menu.addAction("Open Side Panel") { onOpenSidebar(item.id) }
@@ -1213,27 +1228,36 @@ struct TrafficLightBarAligner {
 	var leadingConstraint: Constraint?
 	var lastTop: CGFloat
 	var lastLeading: CGFloat
+	private let initialTop: CGFloat
 
 	init(initialTop: CGFloat, initialLeading: CGFloat) {
+		self.initialTop = initialTop
 		lastTop = initialTop
 		lastLeading = initialLeading
 	}
 
-	mutating func align(in view: NSView, barHeight: CGFloat, minTop: CGFloat, leadingGap: CGFloat) {
-		guard let window = view.window, let close = window.standardWindowButton(.closeButton),
-		      view.bounds.height > 0, close.bounds.height > 0 else { return }
-		let top = max(minTop, round(view.bounds.height - view.convert(close.bounds, from: close).midY - barHeight / 2))
-		if abs(top - lastTop) > 0.5 {
-			lastTop = top
-			topConstraint?.update(offset: top)
+	mutating func align(in view: NSView, barHeight: CGFloat, minTop: CGFloat, leadingGap: CGFloat, fullScreenLeading: CGFloat) {
+		guard let window = view.window, view.bounds.height > 0 else { return }
+		guard window.hostsTrafficLights else {
+			apply(top: initialTop, leading: fullScreenLeading)
+			return
 		}
-		if let zoom = window.standardWindowButton(.zoomButton), zoom.bounds.width > 0 {
-			let leading = max(78, round(view.convert(zoom.bounds, from: zoom).maxX + leadingGap))
-			if abs(leading - lastLeading) > 0.5 {
-				lastLeading = leading
-				leadingConstraint?.update(offset: leading)
-			}
+		guard let close = window.standardWindowButton(.closeButton), close.bounds.height > 0 else { return }
+		let windowFromTop = window.frame.height - close.convert(close.bounds, to: nil).midY
+		guard (0...max(barHeight, window.frame.height - window.contentLayoutRect.maxY)).contains(windowFromTop) else { return }
+		let closeMidY = view.convert(close.bounds, from: close).midY
+		let fromTop = view.isFlipped ? closeMidY : (view.bounds.maxY - closeMidY)
+		let leading = window.standardWindowButton(.zoomButton).flatMap { zoom -> CGFloat? in
+			guard zoom.bounds.width > 0 else { return nil }
+			let windowLeading = max(78, round(zoom.convert(zoom.bounds, to: nil).maxX + leadingGap))
+			return max(0, round(view.convert(NSPoint(x: windowLeading, y: 0), from: nil).x))
 		}
+		apply(top: max(minTop, round(fromTop - barHeight / 2)), leading: leading)
+	}
+
+	private mutating func apply(top: CGFloat, leading: CGFloat?) {
+		if abs(top - lastTop) > 0.5 { lastTop = top; topConstraint?.update(offset: top) }
+		if let leading, abs(leading - lastLeading) > 0.5 { lastLeading = leading; leadingConstraint?.update(offset: leading) }
 	}
 }
 
@@ -1341,7 +1365,8 @@ extension NSMenuItem {
 			item.isEnabled = false
 			return item
 		}
-		let picker = NSSharingServicePicker(items: items)
+		let sanitizedItems = items.map { ($0 as? URL)?.sanitizedForCopying ?? $0 }
+		let picker = NSSharingServicePicker(items: sanitizedItems)
 		guard picker.responds(to: ShareSubmenuDelegate.menuSelector) else {
 			let fallback = picker.standardShareMenuItem
 			fallback.title = "Share"
@@ -1529,10 +1554,23 @@ extension NSButton {
 	}
 }
 
+extension URL {
+	var sanitizedForCopying: URL {
+		isHTTPOrHTTPS ? MosaicSanitizeTrackingURL(self) : self
+	}
+}
+
 @MainActor
 extension NSPasteboard {
 	static func copyString(_ string: String) {
 		general.clearContents(); general.setString(string, forType: .string)
+	}
+
+	@discardableResult
+	static func copyURL(_ url: URL, sanitize: Bool = true) -> URL {
+		let output = sanitize ? url.sanitizedForCopying : url
+		copyString(output.absoluteString)
+		return output
 	}
 }
 

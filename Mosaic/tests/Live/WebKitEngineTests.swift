@@ -161,12 +161,14 @@ extension LiveSuite {
 				#expect(peekWebView !== webView)
 				#expect(peekWebView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
 
-				// Mosaic Lite window targeting a light space also keeps its web view on system appearance.
+				// Mosaic Lite uses its fixed appearance-based theme (ignoring the light Space theme) and keeps its web view on system appearance.
 				let lite = MosaicLiteWindowController(store: store, initialURL: URL(string: "about:blank"), runtime: controller.pool.runtime)
 				defer { lite.close() }
 				#expect(lite.window?.appearance == nil)
-				#expect(lite.window?.trafficLightButtons.allSatisfy { $0.appearance?.name == .aqua } == true)
+				#expect(lite.window?.trafficLightButtons.allSatisfy { $0.appearance?.name == .darkAqua } == true)
 				#expect(lite.webView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+				#expect(lite.backgroundView.gradientLayer.locations == [0, 0.75, 1])
+				#expect(lite.backgroundView.grainLayer.opacity == 0)
 			}
 		}
 
@@ -414,6 +416,44 @@ extension LiveSuite {
 				#expect(cellLayer.borderColor == savedBorderColor)
 				#expect(cellLayer.borderWidth == savedBorder)
 				#expect(cellLayer.shadowOpacity == savedShadowOpacity)
+			}
+		}
+
+		@Test func `sanitizedForCopying strips WebPrivacy tracking parameters and preserves non-HTTP URLs`() async throws {
+			let tracked = try #require(URL(string: "https://example.com/article?fbclid=IwAR123&gclid=Cj0KCQ&mc_eid=999&utm_source=news&keep=1"))
+			#expect(tracked.sanitizedForCopying.absoluteString == "https://example.com/article?utm_source=news&keep=1")
+
+			let ig = try #require(URL(string: "https://www.instagram.com/p/ABC123/?igshid=xyz&igsh=abc"))
+			#expect(ig.sanitizedForCopying.absoluteString == "https://www.instagram.com/p/ABC123/")
+
+			let xPost = try #require(URL(string: "https://x.com/user/status/123456?s=20&t=abcdef&cn=foo&a=bar"))
+			#expect(xPost.sanitizedForCopying.absoluteString == "https://x.com/user/status/123456?s=20")
+
+			let custom = try #require(URL(string: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html?fbclid=123"))
+			#expect(custom.sanitizedForCopying == custom)
+
+			// BrowserWindowController.copyURL copies sanitized URLs and only attaches Toast share URLs for HTTP(S).
+			try await withMainWindow(store: BrowserStore.makePrivate()) { controller, _, _ in
+				controller.copyURL(tracked, toast: "Copied Current URL")
+				#expect(NSPasteboard.general.string(forType: .string) == "https://example.com/article?utm_source=news&keep=1")
+				#expect(controller.toastView?.shareURL?.absoluteString == "https://example.com/article?utm_source=news&keep=1")
+
+				controller.copyURL(custom, toast: "Copied Current URL")
+				#expect(NSPasteboard.general.string(forType: .string) == custom.absoluteString)
+				#expect(controller.toastView?.shareURL == nil)
+			}
+		}
+
+		@Test func `Handoff NSUserActivity disables Spotlight search and public indexing`() async throws {
+			let store = BrowserStore()
+			try await withMainWindow(store: store) { controller, _, window in
+				let tab = try #require(store.openTab(url: URL(string: "https://example.com/handoff")!, title: "Handoff Page", select: true))
+				_ = controller.ensureTabSession(for: tab, restoreFromDisk: false)
+				#expect(await eventually { window.userActivity?.webpageURL?.absoluteString == "https://example.com/handoff" })
+				let activity = try #require(window.userActivity)
+				#expect(activity.isEligibleForHandoff)
+				#expect(!activity.isEligibleForSearch)
+				#expect(!activity.isEligibleForPublicIndexing)
 			}
 		}
 	}

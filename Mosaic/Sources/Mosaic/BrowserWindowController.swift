@@ -25,6 +25,7 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 	let findBar = FindBarView()
 	private var _commandPalette: CommandPaletteController?
 	private(set) var toastView: ToastView?
+	private var trafficLightAppearance: NSAppearance?
 
 	var commandPalette: CommandPaletteController {
 		if let existing = _commandPalette {
@@ -162,26 +163,43 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 		didHandlePaletteSelection()
 	}
 
-	func applyWindowTheme(
-		_ palette: SpacePalette, extraBackgrounds: [SpaceTintBackgroundView] = [],
-		animatedDuration: CFTimeInterval = 0
-	) {
-		for bg in [backgroundView] + extraBackgrounds {
-			bg.applyTheme(palette, animatedDuration: animatedDuration)
-		}
+	func applyWindowTheme(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
+		backgroundView.applyTheme(palette, animatedDuration: animatedDuration)
 		CATransaction.withoutAnimation {
-			let hairline = palette.hairline.cgColor
-			viewportView.applyChrome(borderColor: hairline, isDark: palette.isDark)
-			for extra in extraBackgrounds {
-				extra.layer?.borderColor = hairline
-			}
+			viewportView.applyChrome(borderColor: palette.hairline.cgColor, isDark: palette.isDark)
 		}
 		if activeTargetWebView == nil {
 			viewportView.setBackgroundColor(palette.emptyViewportFill.cgColor, animatedDuration: animatedDuration)
 		}
 		pageOverlay.applyPalette(palette, animatedDuration: animatedDuration)
-		let appearance = palette.appearance
-		window?.trafficLightButtons.forEach { $0.appearance = appearance }
+		trafficLightAppearance = palette.appearance
+		syncTrafficLightAppearance()
+	}
+
+	private func syncTrafficLightAppearance() {
+		guard let window else { return }
+		let appearance = window.hostsTrafficLights ? trafficLightAppearance : nil
+		window.trafficLightButtons.forEach { $0.appearance = appearance }
+	}
+
+	func fullScreenStateDidChange() {
+		syncTrafficLightAppearance()
+		backgroundView.needsLayout = true
+	}
+
+	private func updateFullScreenTransition(entering: Bool) {
+		(window as? MosaicWindow)?.isEnteringFullScreen = entering
+		fullScreenStateDidChange()
+	}
+
+	func windowWillEnterFullScreen(_: Notification) { updateFullScreenTransition(entering: true) }
+	func windowDidEnterFullScreen(_: Notification) { (window as? MosaicWindow)?.isEnteringFullScreen = false }
+	func windowDidFailToEnterFullScreen(_: NSWindow) { updateFullScreenTransition(entering: false) }
+	func windowDidExitFullScreen(_: Notification) { updateFullScreenTransition(entering: false) }
+
+	func copyURL(_ url: URL, toast: String = "Copied Link", sanitize: Bool = true) {
+		let output = NSPasteboard.copyURL(url, sanitize: sanitize)
+		showToast(toast, shareURL: output.isHTTPOrHTTPS ? output : nil)
 	}
 
 	func clearSiteData(_ scope: SiteDataScope, in webView: MosaicWebView?) {
@@ -253,8 +271,7 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 			case .togglePiP: activeTargetWebView?.togglePictureInPicture()
 			case .copyURL:
 				guard let url = activePageURL else { return }
-				NSPasteboard.copyString(url.absoluteString)
-				showToast("Copied Current URL", shareURL: url)
+				copyURL(url, toast: "Copied Current URL")
 			case .translatePage:
 				activeTargetWebView?.translation.toggleFromMenu()
 			case .focusAddress, .expandToTab: break

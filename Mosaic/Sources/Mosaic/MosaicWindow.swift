@@ -95,6 +95,7 @@ final class SpaceTintBackgroundView: NSView {
 	}()
 
 	var onLayout: (() -> Void)?
+	var onAppearanceChanged: (() -> Void)?
 
 	let gradientLayer = CAGradientLayer()
 	let grainLayer = CALayer()
@@ -126,9 +127,17 @@ final class SpaceTintBackgroundView: NSView {
 		onLayout?()
 	}
 
+	override func viewDidChangeEffectiveAppearance() {
+		super.viewDidChangeEffectiveAppearance()
+		onAppearanceChanged?()
+	}
+
 	func applyTheme(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
 		let colors = palette.gradientStops.map(\.cgColor)
 		let opacity = palette.grainOpacity
+		CATransaction.withoutAnimation {
+			gradientLayer.locations = palette.gradientLocations
+		}
 		if animatedDuration > 0, gradientLayer.colors != nil {
 			gradientLayer.animate("colors", to: colors, duration: animatedDuration, timing: .mosaicEaseOut, key: "themeColors")
 			grainLayer.animate("opacity", to: opacity, duration: animatedDuration, timing: .mosaicEaseOut, key: "themeGrain")
@@ -164,6 +173,7 @@ extension NSApplication {
 @MainActor
 final class MosaicWindow: NSWindow {
 	var onInterceptEvent: ((NSEvent) -> Bool)?
+	var isEnteringFullScreen = false
 
 	override func sendEvent(_ event: NSEvent) {
 		if event.type == .keyDown || event.type == .flagsChanged, onInterceptEvent?(event) == true {
@@ -241,6 +251,12 @@ extension NSWindow {
 	var trafficLightButtons: [NSButton] {
 		[NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap(standardWindowButton)
 	}
+
+	var hostsTrafficLights: Bool {
+		!styleMask.contains(.fullScreen)
+			&& (self as? MosaicWindow)?.isEnteringFullScreen != true
+			&& standardWindowButton(.closeButton)?.window === self
+	}
 }
 
 extension NSColor {
@@ -264,6 +280,7 @@ struct SpacePalette: Equatable {
 	let tint: NSColor
 	let accent: NSColor
 	let gradientStops: [NSColor]
+	var gradientLocations: [NSNumber]? = nil
 	let grainOpacity: Float
 	let isDark: Bool
 	let primaryText: NSColor
@@ -278,7 +295,9 @@ struct SpacePalette: Equatable {
 	var appearance: NSAppearance? {
 		NSAppearance(named: isDark ? .darkAqua : .aqua)
 	}
+}
 
+extension SpacePalette {
 	init(
 		tint: NSColor,
 		accent: NSColor = NSColor(mosaicHex: SpaceTheme.default.accentHex),
@@ -347,6 +366,38 @@ struct SpacePalette: Equatable {
 
 	func overlay(dark: CGFloat, light: CGFloat) -> NSColor {
 		NSColor.color(alpha: isDark ? dark : light, dark: isDark)
+	}
+
+	static func mosaicLite(isDark: Bool) -> SpacePalette {
+		func p3(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, alpha: CGFloat = 1) -> NSColor {
+			NSColor(displayP3Red: r / 255, green: g / 255, blue: b / 255, alpha: alpha)
+		}
+		// Pre-composite the gradient stops over the solid base tint (black 17.5% dark / white 47.5% light).
+		let (gAlpha, bAlpha, bVal): (CGFloat, CGFloat, CGFloat) = isDark ? (0.64, 0.175, 0) : (0.475, 0.475, 1)
+		let outAlpha = gAlpha + bAlpha * (1 - gAlpha)
+		func stop(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> NSColor {
+			let blend: (CGFloat) -> CGFloat = { ($0 / 255 * gAlpha + bVal * bAlpha * (1 - gAlpha)) / outAlpha }
+			return NSColor(displayP3Red: blend(r), green: blend(g), blue: blend(b), alpha: outAlpha)
+		}
+		let first = isDark ? stop(0x01, 0x02, 0x1E) : stop(0xC8, 0xCA, 0xFE)
+		let second = isDark ? stop(0x17, 0x01, 0x1E) : stop(0xFF, 0xE6, 0xE6)
+		let primary = isDark ? NSColor.white : NSColor.black
+		return SpacePalette(
+			tint: first,
+			accent: second,
+			gradientStops: [first, second, second],
+			gradientLocations: [0, 0.75, 1],
+			grainOpacity: 0,
+			isDark: isDark,
+			primaryText: primary,
+			secondaryText: primary.withAlphaComponent(isDark ? 0.56 : 0.52),
+			pillFill: isDark ? p3(0xFA, 0xFB, 0xFF, alpha: 0.10) : p3(0x0E, 0x0F, 0x10, alpha: 0.06),
+			selectedFill: NSColor.white.withAlphaComponent(isDark ? 0.29 : 0.82),
+			hoverFill: NSColor.color(alpha: isDark ? 0.09 : 0.06, dark: isDark),
+			hairline: NSColor.color(alpha: 0.08, dark: isDark),
+			pillHoverFill: isDark ? p3(0xFA, 0xFB, 0xFF, alpha: 0.15) : p3(0x0E, 0x0F, 0x10, alpha: 0.10),
+			emptyViewportFill: isDark ? p3(0x12, 0x0A, 0x1E) : p3(0xFA, 0xF5, 0xFA)
+		)
 	}
 
 	static let `default` = SpacePalette(theme: .default)

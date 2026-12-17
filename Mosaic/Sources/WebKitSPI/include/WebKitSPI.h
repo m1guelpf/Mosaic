@@ -226,5 +226,6 @@ WK_SWIFT_UI_ACTOR
 WK_SWIFT_UI_ACTOR extern NSArray<NSString *> *MosaicExtensionContextErrorMessages(WKWebExtensionContext *context);
 WK_SWIFT_UI_ACTOR extern void MosaicTrackWebExtensionMenuContext(NSString * _Nullable contextID);
 extern BOOL MosaicIsDomainPublicSuffix(NSString *domain);
+extern NSURL *MosaicSanitizeTrackingURL(NSURL *url);
 
 NS_ASSUME_NONNULL_END

@@ -1,5 +1,6 @@
 #import "WebKitSPI.h"
 
+#import <dlfcn.h>
 #import <objc/runtime.h>
 
 #pragma clang diagnostic push
@@ -29,6 +30,10 @@ extern Boolean _CFHostIsDomainTopLevel(CFStringRef domain);
 
 @interface _WKFeature : NSObject
 @property (nonatomic, copy, readonly, nullable) NSString *key;
+@end
+
+@interface NSURL (WebPrivacySPI)
+- (NSURL *)_wp_urlByRemovingTrackingInformation;
 @end
 
 @interface _WKNowPlayingMetadata : NSObject
@@ -216,22 +221,26 @@ void MosaicConfigureSafariParityPreferences(WKPreferences *preferences) {
         for (_WKFeature *feature in [WKPreferences _features]) {
             if (feature.key) { index[feature.key] = feature; }
         }
-        NSArray<NSString *> *onKeys = @[
+        NSArray<_WKFeature *> *(^resolve)(NSArray<NSString *> *) = ^(NSArray<NSString *> *keys) {
+            NSMutableArray<_WKFeature *> *result = [NSMutableArray arrayWithCapacity:keys.count];
+            for (NSString *key in keys) { if (index[key]) { [result addObject:index[key]]; } }
+            return [result copy];
+        };
+        enabledFeatures = resolve(@[
             @"ApplePayEnabled", @"MediaDevicesEnabled", @"AllowsPictureInPictureMediaPlayback",
             @"RequestIdleCallbackEnabled", @"IsAccessibilityIsolatedTreeEnabled", @"AsynchronousSpellCheckingEnabled",
             @"ThreadedTimeBasedAnimationsEnabled", @"RespondToThermalPressureAggressively",
-            @"ShouldUseServiceWorkerShortTimeout", @"MultiProcessBackForwardCacheEnabled",
-            @"SpeculationRulesPrefetchEnabled", @"LinkPrefetchEnabled", @"WebCodecsAV1Enabled", @"WebRTCAV1CodecEnabled",
-            @"FilterLinkDecorationByDefaultEnabled", @"LinkSanitizerEnabled",
+            @"MultiProcessBackForwardCacheEnabled",
+            @"LinkPrefetchEnabled", @"WebCodecsAV1Enabled", @"WebRTCAV1CodecEnabled",
+            @"FilterLinkDecorationByDefaultEnabled",
             @"VerifyWindowOpenUserGestureFromUIProcess", @"IFrameResourceMonitoringEnabled",
             @"ContextMenuQRCodeDetectionEnabled", @"ImageAnalysisDuringFindInPageEnabled", @"FindInVideoEnabled",
             @"ServiceControlsEnabled", @"ImageControlsEnabled", @"ShowMediaStatsContextMenuItemEnabled",
-        ];
-        NSMutableArray<_WKFeature *> *on = [NSMutableArray arrayWithCapacity:onKeys.count];
-        for (NSString *key in onKeys) { if (index[key]) { [on addObject:index[key]]; } }
-        enabledFeatures = [on copy];
-        _WKFeature *backspace = index[@"BackspaceKeyNavigationEnabled"];
-        disabledFeatures = backspace ? @[ backspace ] : @[];
+        ]);
+        disabledFeatures = resolve(@[
+            @"BackspaceKeyNavigationEnabled",
+            @"SpeculationRulesPrefetchEnabled",
+        ]);
     });
 
     preferences.elementFullscreenEnabled = YES;
@@ -699,6 +708,17 @@ void MosaicTrackWebExtensionMenuContext(NSString * _Nullable contextID) {
 
 BOOL MosaicIsDomainPublicSuffix(NSString *domain) {
     return domain.length > 0 && _CFHostIsDomainTopLevel((__bridge CFStringRef)domain) != 0;
+}
+
+NSURL *MosaicSanitizeTrackingURL(NSURL *url) {
+    static BOOL supported = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/PrivateFrameworks/WebPrivacy.framework/WebPrivacy", RTLD_LAZY);
+        supported = [NSURL instancesRespondToSelector:@selector(_wp_urlByRemovingTrackingInformation)]
+            && [NSURL instancesRespondToSelector:NSSelectorFromString(@"_lp_highLevelDomain")];
+    });
+    return supported ? ([url _wp_urlByRemovingTrackingInformation] ?: url) : url;
 }
 
 #pragma clang diagnostic pop

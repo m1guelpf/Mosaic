@@ -278,5 +278,89 @@ extension LiveSuite {
 				}
 			}
 		}
+
+		@Test func `ExtensionManager starts profile controllers lazily and counts injected content_scripts weight`() async throws {
+			#expect(ExtensionManager.injectedContentCount(in: [:]) == 0)
+			#expect(ExtensionManager.injectedContentCount(in: [
+				"content_scripts": [
+					["matches": ["https://a.example/*"], "css": ["a.css", "b.css"], "js": ["a.js"]],
+					["matches": ["https://b.example/*"], "js": ["b.js", "c.js"]],
+				],
+			]) == 5)
+
+			try await withTempDirectory("mosaic-ext-lazy-profile") { tempRoot in
+				let store = BrowserStore()
+				let profileA = try #require(store.activeProfile?.id)
+				let profileB = store.createProfile(name: "Work").id
+
+				let extADir = tempRoot.appending(path: "srcA", directoryHint: .isDirectory)
+				let extBDir = tempRoot.appending(path: "srcB", directoryHint: .isDirectory)
+				try ExtensionHarness.writeFiles([
+					"manifest.json": #"{"manifest_version":3,"name":"Ext A","version":"1.0","description":"test"}"#,
+				], to: extADir)
+				try ExtensionHarness.writeFiles([
+					"manifest.json": #"{"manifest_version":3,"name":"Ext B","version":"1.0","description":"test","options_ui":{"page":"options.html"}}"#,
+					"options.html": "<!doctype html><html><body>Options</body></html>",
+				], to: extBDir)
+
+				let storage = tempRoot.appending(path: "storage", directoryHint: .isDirectory)
+				let seeder = ExtensionManager(storageRoot: storage, notifications: TestNotificationClient())
+				seeder.dataStoreProvider = { _ in .nonPersistent() }
+				_ = try await seeder.installUnpacked(from: extADir, profileID: profileA)
+				let recordB = try await seeder.installUnpacked(from: extBDir, profileID: profileB)
+				seeder.stop()
+
+				let manager = ExtensionManager(storageRoot: storage, notifications: TestNotificationClient())
+				manager.dataStoreProvider = { _ in .nonPersistent() }
+				defer { manager.stop() }
+
+				#expect(!manager.hasLoadedController(for: profileA) && !manager.hasLoadedController(for: profileB))
+
+				manager.start(profileID: profileA)
+				#expect(await eventually { manager.hasLoadedController(for: profileA) && manager.controller(for: profileA).extensionContexts.count == 1 })
+				#expect(!manager.hasLoadedController(for: profileB))
+
+				// Toggling an extension in an unstarted profile persists without spinning up its controller.
+				await manager.setEnabled(recordB.id, isEnabled: false)
+				await manager.setEnabled(recordB.id, isEnabled: true)
+				#expect(!manager.hasLoadedController(for: profileB))
+
+				// Opening options on an unstarted profile starts its controller on demand.
+				let host = TestExtensionTabHost(profileID: profileB, tabID: UUID())
+				var openedOptionsURL: URL?
+				host.onOpenTab = { url, pid in guard pid == profileB else { return nil }; openedOptionsURL = url; return UUID() }
+				manager.browserHost = host
+				#expect(await manager.openOptionsPage(for: recordB.id))
+				#expect(openedOptionsURL?.lastPathComponent == "options.html")
+				#expect(manager.hasLoadedController(for: profileB) && manager.controller(for: profileB).extensionContexts.count == 1)
+
+				manager.stop()
+				#expect(!manager.hasLoadedController(for: profileA) && !manager.hasLoadedController(for: profileB))
+			}
+		}
+
+		@Test func `ExtensionBrowserHost exposes only live WebTabPool sessions and removes hibernated tabs`() async throws {
+			let store = BrowserStore()
+			let profileID = try #require(store.activeProfile?.id)
+			let coldTab = try #require(store.openTab(url: URL(string: "https://cold.example.com")!, kind: .today, select: false))
+			let liveTab = try #require(store.openTab(url: URL(string: "https://live.example.com")!, kind: .today, select: true))
+
+			try await withMainWindow(store: store) { controller, pool, _ in
+				_ = controller.ensureTabSession(for: liveTab, restoreFromDisk: false)
+				#expect(controller.extensionTabIDs(for: profileID) == [liveTab.id])
+				#expect(controller.extensionTabIndex(of: liveTab.id, for: profileID) == 0)
+				#expect(controller.extensionTabIndex(of: coldTab.id, for: profileID) == nil)
+				#expect(controller.extensionActiveTabID(for: profileID) == liveTab.id)
+
+				_ = controller.ensureTabSession(for: coldTab, restoreFromDisk: false)
+				#expect(controller.extensionTabIDs(for: profileID) == [liveTab.id, coldTab.id])
+				#expect(controller.extensionTabIndex(of: liveTab.id, for: profileID) == 0)
+				#expect(controller.extensionTabIndex(of: coldTab.id, for: profileID) == 1)
+
+				#expect(await pool.hibernateTab(coldTab.id, captureSnapshot: false))
+				#expect(controller.extensionTabIDs(for: profileID) == [liveTab.id])
+				#expect(controller.extensionTabIndex(of: liveTab.id, for: profileID) == 0)
+			}
+		}
 	}
 }

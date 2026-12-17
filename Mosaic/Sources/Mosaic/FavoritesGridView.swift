@@ -95,7 +95,8 @@ final class FavoritesGridView: NSView {
 
 	func update(
 		tabs: [TabRecord], activeTabID: UUID?, isAudioPlaying: (UUID) -> Bool,
-		palette: SpacePalette, peekIndicators: [UUID: ActivePeekIndicator] = [:]
+		palette: SpacePalette, peekIndicators: [UUID: ActivePeekIndicator] = [:],
+		animateReorder: Bool = false
 	) {
 		lastPalette = palette
 		guard !tabs.isEmpty else {
@@ -106,7 +107,15 @@ final class FavoritesGridView: NSView {
 			return
 		}
 		isHidden = false
+		var oldTileOrigins: [UUID: CGPoint] = [:]
 		if tabs.map(\.id) != tiles.map(\.tabID) {
+			if animateReorder {
+				oldTileOrigins = Dictionary(uniqueKeysWithValues: tiles.map { tile in
+					let origin = tile.convert(tile.bounds, to: self).origin
+					let live = tile.layer?.liveTranslation ?? .zero
+					return (tile.tabID, CGPoint(x: origin.x + live.x, y: origin.y + live.y))
+				})
+			}
 			stackView.clearArrangedSubviews()
 			tiles.removeAll()
 			let columns = min(4, max(1, tabs.count))
@@ -138,6 +147,14 @@ final class FavoritesGridView: NSView {
 				palette: palette, peekIndicator: peekIndicators[tab.id]
 			)
 			tile.contextMenuProvider = { [weak self] in self?.makeContextMenu?(tab) }
+		}
+		if !oldTileOrigins.isEmpty {
+			layoutSubtreeIfNeeded()
+			for tile in tiles {
+				guard let old = oldTileOrigins[tile.tabID], let layer = tile.layer else { continue }
+				let cur = tile.convert(tile.bounds, to: self).origin
+				layer.animateSlide(from: CGPoint(x: old.x - cur.x, y: old.y - cur.y), duration: 0.125, key: "favoriteSlide")
+			}
 		}
 		syncEmptyAndDropAppearance()
 	}

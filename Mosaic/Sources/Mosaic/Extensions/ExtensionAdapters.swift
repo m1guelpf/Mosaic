@@ -383,7 +383,8 @@ final class ExtensionWindowRegistry {
 	func notifyTabActivated(_ tabID: UUID, previousTabID: UUID?, profileID: UUID) {
 		guard let ctrl = controller(for: profileID) else { return }
 		notifyTabOpened(tabID, profileID: profileID)
-		ctrl.didActivateTab(tabAdapter(for: tabID, profileID: profileID), previousActiveTab: previousTabID.flatMap { tabsByID[$0] })
+		let previous = previousTabID.flatMap { tabsByID[$0] }.flatMap { $0.profileID == profileID ? $0 : nil }
+		ctrl.didActivateTab(tabAdapter(for: tabID, profileID: profileID), previousActiveTab: previous)
 	}
 
 	func notifyTabChanged(_ tabID: UUID, profileID: UUID, properties: WKWebExtension.TabChangedProperties) {

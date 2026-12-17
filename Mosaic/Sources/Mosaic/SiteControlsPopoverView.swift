@@ -85,7 +85,7 @@ struct ExtensionsGridSection: View {
 		.contextMenu {
 			Button(item.isPinned ? "Unpin from Address Bar" : "Pin to Address Bar") { extensionManager.setPinned(item.id, isPinned: !item.isPinned) }
 			if item.hasOptionsPage {
-				Button("Options…") { dismissThen { _ = extensionManager.openOptionsPage(for: item.id) } }
+				Button("Options…") { dismissThen { Task { await extensionManager.openOptionsPage(for: item.id) } } }
 			}
 			if item.hasSidebar, let onOpenSidebar {
 				Button("Open Side Panel") { dismissThen { onOpenSidebar(item.id) } }

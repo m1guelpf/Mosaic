@@ -68,7 +68,7 @@ enum MainAction: Int, TaggedAction {
 
 enum AppAction: Int, TaggedAction {
 	case newPrivateWindow, newMosaicLite, newProfile
-	case smartUndo, showHistory, clearHistory, toggleStayOnTop, showDownloads
+	case smartUndo, smartRedo, showHistory, clearHistory, toggleStayOnTop, showDownloads
 	case openChromeWebStore, showExtensionsSettings, showProfilesSettings, showSettings, importBrowserData, checkForUpdates, showMainWindow
 
 	static var selector: Selector {

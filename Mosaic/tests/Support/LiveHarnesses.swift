@@ -296,6 +296,7 @@ final class TestExtensionTabHost: ExtensionBrowserHost {
 	var activeTabID: UUID?
 	var webViews: [UUID: WKWebView] = [:]
 	var urls: [UUID: URL] = [:]
+	var onOpenTab: ((URL?, UUID) -> UUID?)?
 
 	init(profileID: UUID, tabID: UUID = UUID()) {
 		self.profileID = profileID
@@ -323,8 +324,8 @@ final class TestExtensionTabHost: ExtensionBrowserHost {
 		ExtensionTabInfo(title: "Test Tab", urlString: urls[id]?.absoluteString ?? "https://auth.example/private", isPinned: false, isPlayingAudio: false, isMuted: false, isLoading: false)
 	}
 
-	func extensionOpenTab(url _: URL?, profileID _: UUID, activate _: Bool, pinned _: Bool) -> UUID? {
-		nil
+	func extensionOpenTab(url: URL?, profileID: UUID, activate _: Bool, pinned _: Bool) -> UUID? {
+		onOpenTab?(url, profileID)
 	}
 
 	func extensionActivateTab(_: UUID) {}

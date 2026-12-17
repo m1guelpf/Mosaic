@@ -179,10 +179,9 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		}
 		store.onTabsInvalidated = { [weak self] items in
 			guard let self else { return }
-			for (id, profileID) in items {
+			for (id, _) in items {
 				self.detachLiveTab(id)
 				self.mcpController?.notifyTabClosed(tabID: id)
-				self.extensionManager?.notifyTabClosed(id, profileID: profileID)
 			}
 			if self.isStarted {
 				self.syncDisplayedTab(self.store.activeTabID)
@@ -220,6 +219,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	}
 
 	func windowDidBecomeKey(_: Notification) {
+		sidebarLayout.windowDidBecomeKey()
 		if let profileID = store.activeProfile?.id {
 			extensionManager?.notifyWindowFocused(profileID: profileID)
 		}
@@ -227,12 +227,19 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 	func windowDidResignKey(_: Notification) {
 		tabSwitcher.cancel()
+		sidebarLayout.windowDidResignKey()
+	}
+
+	override func fullScreenStateDidChange() {
+		super.fullScreenStateDidChange()
+		sidebarLayout.updateTrafficLightsVisibility(animated: false)
+		sidebarController.view.needsLayout = true
 	}
 
 	func windowWillClose(_: Notification) {
 		tabSwitcher.cancel()
 		loadingIndicator.retarget(nil)
-		sidebarLayout.cancelAnimationIfNeeded()
+		sidebarLayout.windowWillClose()
 		dismissCommandPalette(restoreFocus: false)
 		dismissToast()
 		sidebarController.dismissTransientUI()
@@ -364,7 +371,6 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		sidebarLayout.activeWebViewProvider = { [weak self] in self?.activeWebView }
 		sidebarLayout.onWillHideHoverSidebar = { [weak self] in self?.sidebarController.dismissTransientUI() }
 		sidebarLayout.onSyncViewportBackground = { [weak self] in self?.syncViewportBackgroundColor() }
-		sidebarLayout.onWillShowSidebarBackground = { [weak self] in self?.syncSidebarBackgroundTheme() }
 		sidebarLayout.install(
 			in: backgroundView, window: window, contentHost: contentHost,
 			sidebarView: sidebarController.view
@@ -381,6 +387,10 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	private func startObserving() {
 		observationTokens = [
 			observe { [weak self] in self?.syncDisplayedTab(self?.store.activeTabID) },
+			observe { [weak self] in
+				guard let self, !self.isPrivate, let profileID = self.store.activeProfile?.id else { return }
+				self.extensionManager?.start(profileID: profileID)
+			},
 			observe { [weak self] in
 				guard let self, let event = self.downloadManager.lastStartedEvent, event.id != self.lastAnimatedDownloadID else { return }
 				self.lastAnimatedDownloadID = event.id
@@ -513,7 +523,6 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 			if let host = handoff.url.host(percentEncoded: false) {
 				live.pageZoom = store.pageZoom(for: host, profileID: targetSpace.profileID)
 			}
-			extensionManager?.notifyTabOpened(created.id, profileID: created.profileID)
 		} else if let live = handoff.webView {
 			pool.runtime.closeWebView(live)
 		}
@@ -597,14 +606,12 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		for tab: TabRecord, overrideURL: URL? = nil, activate: Bool = true,
 		existingConfiguration: WKWebViewConfiguration? = nil, restoreFromDisk: Bool = true
 	) -> WebTabSession {
-		let session = pool.ensureSession(
+		pool.ensureSession(
 			tabID: tab.id, profileID: tab.profileID, url: overrideURL ?? URL(string: tab.url),
 			isPrivate: isPrivate, extensionProfileID: extensionProfileID,
 			isMuted: tab.isMuted, activate: activate,
 			existingConfiguration: existingConfiguration, restoreFromDisk: restoreFromDisk
 		)
-		extensionManager?.notifyTabOpened(tab.id, profileID: tab.profileID)
-		return session
 	}
 
 	private func syncDisplayedTab(_ tabID: UUID?) {
@@ -874,6 +881,8 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		lastHandoffKey = (url, tab.title)
 		let activity = window?.userActivity ?? NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
 		activity.isEligibleForHandoff = true
+		activity.isEligibleForSearch = false
+		activity.isEligibleForPublicIndexing = false
 		activity.title = tab.title
 		activity.webpageURL = url
 		window?.userActivity = activity
@@ -889,29 +898,19 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		sidebarLayout.transientUIDidDismiss()
 	}
 
-	private var activeSidebarBackgrounds: [SpaceTintBackgroundView] {
-		sidebarLayout.sidebarBackground.isHidden ? [] : [sidebarLayout.sidebarBackground]
-	}
-
-	private func syncSidebarBackgroundTheme() {
-		let p = sidebarController.effectivePalette
-		sidebarLayout.sidebarBackground.applyTheme(p)
-		CATransaction.withoutAnimation { sidebarLayout.sidebarBackground.layer?.borderColor = p.hairline.cgColor }
-	}
-
 	func applyThemePalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
 		guard appliedThemePalette != palette else { return }
 		appliedThemePalette = palette
 		loadingIndicator.applyPalette(palette)
-		applyWindowTheme(palette, extraBackgrounds: activeSidebarBackgrounds, animatedDuration: animatedDuration)
+		applyWindowTheme(palette, animatedDuration: animatedDuration)
+		sidebarLayout.applyPalette(palette, animatedDuration: animatedDuration)
 	}
 
 	func previewSpaceTheme(from source: SpacePalette, to target: SpacePalette, fraction: CGFloat) {
 		appliedThemePalette = nil
-		applyWindowTheme(
-			source.blended(toward: target, fraction: fraction),
-			extraBackgrounds: activeSidebarBackgrounds
-		)
+		let blended = source.blended(toward: target, fraction: fraction)
+		applyWindowTheme(blended)
+		sidebarLayout.applyPalette(blended)
 	}
 
 	func endSpaceThemePreview(animatedDuration: CFTimeInterval = 0) {
@@ -1281,7 +1280,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 			return super.validateMenuItem(menuItem)
 		}
 		switch action {
-			case .reopenClosedTab: return !store.undoStack.isEmpty
+			case .reopenClosedTab: return store.hasClosedTabsToUndo
 			case .sleepTab: return !isPrivate && store.activeTab != nil
 			case .toggleMute: return activeTargetWebView != nil
 			case .toggleSidebar:

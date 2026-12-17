@@ -85,8 +85,12 @@ extension CoreSuite.Store {
 			store.removeTabsAfterConfirmingUnload(store.todayTabs(in: spaceID), partial: true, in: spaceID)
 			#expect(store.todayTabs(in: spaceID).map(\.id) == [dirty.id])
 			#expect(store.tabs[id: pinned.id] != nil && store.tabs[id: clean.id] == nil)
-			#expect(store.undoStack.last?.map(\.id).contains(dirty.id) == false)
-			#expect(store.undoStack.last?.map(\.id).contains(clean.id) == true)
+			if case let .restoreTabs(batch, _) = store.undoActions.last {
+				#expect(!batch.map(\.id).contains(dirty.id))
+				#expect(batch.map(\.id).contains(clean.id))
+			} else {
+				Issue.record("Expected restoreTabs entry in undoActions")
+			}
 
 			// Undo restores closed Today tabs; ungated Clear Today archives all Today tabs while keeping pinned.
 			#expect(store.undoLastClose().count == 2)
@@ -148,7 +152,7 @@ extension CoreSuite.Store {
 			_ = store.closeTab(spaceTab.id, forceDelete: true)
 			invalidated.removeAll()
 			store.deleteSpace(workSpace.id)
-			#expect(store.undoStack.isEmpty && invalidated.contains { $0.0 == tab.id } && store.activeSpaceID == homeSpace.id)
+			#expect(!store.hasClosedTabsToUndo && invalidated.contains { $0.0 == tab.id } && store.activeSpaceID == homeSpace.id)
 			#expect(store.deleteProfile(work.id))
 			expectNoDifference(deletedProfiles, [work.id])
 		}
@@ -585,6 +589,248 @@ extension CoreSuite.Store {
 		}
 
 		@Test(.dependency(\.continuousClock, ContinuousClock()))
+		func `TrafficLightBarAligner and sidebar fullscreen lifecycle handle reparented titlebar buttons without layout loops`() async throws {
+			final class ReparentableTrafficLightWindow: NSWindow {
+				var overrideStyleMask: NSWindow.StyleMask?
+				var reparentedButtons: [NSWindow.ButtonType: NSButton] = [:]
+
+				override var styleMask: NSWindow.StyleMask {
+					get { overrideStyleMask ?? super.styleMask }
+					set { super.styleMask = newValue }
+				}
+
+				override func standardWindowButton(_ b: NSWindow.ButtonType) -> NSButton? {
+					reparentedButtons[b] ?? super.standardWindowButton(b)
+				}
+			}
+
+			let initialFrame = NSRect(x: 40, y: 40, width: 900, height: 600)
+			let window = ReparentableTrafficLightWindow(
+				contentRect: initialFrame,
+				styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+				backing: .buffered,
+				defer: false
+			)
+			let toolbar = NSToolbar(identifier: "MosaicFullScreenTestToolbar")
+			toolbar.displayMode = .iconOnly
+			window.toolbar = toolbar
+			window.toolbarStyle = .unifiedCompact
+
+			let store = BrowserStore.makePrivate()
+			let sidebar = SidebarViewController(store: store, adblockManager: AdblockManager())
+			let bg = SpaceTintBackgroundView(frame: NSRect(origin: .zero, size: initialFrame.size))
+			window.contentView = bg
+			let contentHost = NSView()
+			let layout = SidebarContainerController(isPrivate: true)
+			layout.install(in: bg, window: window, contentHost: contentHost, sidebarView: sidebar.view)
+			let overlay = PageOverlayView()
+			contentHost.mountAutoresizing(overlay)
+			hideTestWindow(window)
+			defer { window.orderOut(nil) }
+			let initialSize = window.frame.size
+
+			window.layoutIfNeeded()
+			let toggleButton = try #require(sidebar.view.recursiveSubviews.compactMap { $0 as? HoverIconButton }.first { $0.toolTip == "Toggle Sidebar (⌘S)" })
+			let windowedLeading = sidebar.view.convert(toggleButton.bounds, from: toggleButton).minX
+			#expect(windowedLeading >= 78)
+			#expect(window.frame.size == initialSize)
+
+			// Simulate macOS full screen moving traffic lights into NSToolbarFullScreenWindow (a different NSWindow).
+			let fsTitlebarWindow = NSWindow(contentRect: NSRect(x: 0, y: 1400, width: 900, height: 38), styleMask: [.borderless], backing: .buffered, defer: false)
+			let fsClose = NSButton(frame: NSRect(x: 14, y: 12, width: 14, height: 14))
+			let fsZoom = NSButton(frame: NSRect(x: 54, y: 12, width: 14, height: 14))
+			fsTitlebarWindow.contentView?.addSubviews(fsClose, fsZoom)
+			window.reparentedButtons = [.closeButton: fsClose, .zoomButton: fsZoom]
+
+			sidebar.view.needsLayout = true
+			window.layoutIfNeeded()
+			let fsFrame = sidebar.view.convert(toggleButton.bounds, from: toggleButton)
+			#expect(abs(fsFrame.minX - 6) < 1)
+			#expect(abs((sidebar.view.bounds.maxY - fsFrame.maxY) - 7) < 1)
+			#expect(window.frame.size == initialSize)
+
+			// Full-screen styleMask also uses fullscreen offsets even if buttons are still reported inside the window.
+			window.reparentedButtons = [:]
+			window.overrideStyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView, .fullScreen]
+			sidebar.view.needsLayout = true
+			window.layoutIfNeeded()
+			#expect(abs(sidebar.view.convert(toggleButton.bounds, from: toggleButton).minX - 6) < 1)
+			#expect(window.frame.size == initialSize)
+
+			// Transiently mispositioned close button near y = 0 inside the same window is ignored instead of looping.
+			let bottomClose = NSButton(frame: NSRect(x: 14, y: 0, width: 14, height: 14))
+			bg.addSubview(bottomClose)
+			window.overrideStyleMask = nil
+			window.reparentedButtons = [.closeButton: bottomClose]
+			sidebar.view.needsLayout = true
+			window.layoutIfNeeded()
+			#expect(window.frame.size == initialSize)
+			bottomClose.removeFromSuperview()
+
+			// Exiting full screen restores windowed traffic-light alignment.
+			window.reparentedButtons = [:]
+			sidebar.view.needsLayout = true
+			window.layoutIfNeeded()
+			#expect(abs(sidebar.view.convert(toggleButton.bounds, from: toggleButton).minX - windowedLeading) < 1)
+			#expect(window.frame.size == initialSize)
+
+			// A zero-height close button inside the same window is ignored instead of snapping to fullscreen leading.
+			let zeroClose = NSButton(frame: .zero)
+			bg.addSubview(zeroClose)
+			window.reparentedButtons = [.closeButton: zeroClose]
+			sidebar.view.needsLayout = true
+			window.layoutIfNeeded()
+			#expect(abs(sidebar.view.convert(toggleButton.bounds, from: toggleButton).minX - windowedLeading) < 1)
+			zeroClose.removeFromSuperview()
+			window.reparentedButtons = [:]
+
+			// Fullscreen transitions keep system traffic lights visible even when the sidebar is collapsed.
+			try await withMainWindow(store: BrowserStore.makePrivate()) { controller, _, mainWindow in
+				controller.sidebarLayout.toggle(canAnimate: false)
+				#expect(controller.sidebarLayout.isSidebarCollapsed)
+				#expect(mainWindow.trafficLightButtons.allSatisfy { $0.isHidden })
+
+				controller.windowWillEnterFullScreen(Notification(name: NSWindow.willEnterFullScreenNotification, object: mainWindow))
+				#expect(mainWindow.trafficLightButtons.allSatisfy { !$0.isHidden && $0.alphaValue == 1 && $0.appearance == nil })
+
+				// Toggling sidebar while entering/in full screen never re-hides the fullscreen titlebar buttons.
+				controller.sidebarLayout.toggle(canAnimate: false)
+				controller.sidebarLayout.toggle(canAnimate: false)
+				#expect(mainWindow.trafficLightButtons.allSatisfy { !$0.isHidden && $0.alphaValue == 1 })
+
+				controller.windowDidExitFullScreen(Notification(name: NSWindow.didExitFullScreenNotification, object: mainWindow))
+				#expect(mainWindow.trafficLightButtons.allSatisfy { $0.isHidden })
+				#expect(mainWindow.trafficLightButtons.allSatisfy { $0.appearance != nil })
+			}
+		}
+
+		@Test func `Collapsed sidebar hover uses expanding edge zone, dual 80ms/150ms timers, fullscreen guard, and 75pt exit tolerance`() async {
+			let clock = TestClock()
+			let size = NSSize(width: 1200, height: 800)
+
+			// Activation geometry expands from [0, 6] to [-20, 15] once armed; keep-open adds 5pt margin + 75pt tolerance.
+			#expect(SidebarHoverTracker.isInActivationRegion(NSPoint(x: 6, y: 400), windowSize: size, isArmed: false))
+			#expect(!SidebarHoverTracker.isInActivationRegion(NSPoint(x: 7, y: 400), windowSize: size, isArmed: false))
+			#expect(!SidebarHoverTracker.isInActivationRegion(NSPoint(x: -5, y: 400), windowSize: size, isArmed: false))
+			#expect(SidebarHoverTracker.isInActivationRegion(NSPoint(x: 15, y: 400), windowSize: size, isArmed: true))
+			#expect(SidebarHoverTracker.isInActivationRegion(NSPoint(x: -20, y: 400), windowSize: size, isArmed: true))
+			#expect(!SidebarHoverTracker.isInActivationRegion(NSPoint(x: 16, y: 400), windowSize: size, isArmed: true))
+			#expect(!SidebarHoverTracker.isInActivationRegion(NSPoint(x: -21, y: 400), windowSize: size, isArmed: true))
+			#expect(SidebarHoverTracker.isInKeepOpenRegion(NSPoint(x: 308, y: 400), windowSize: size, sidebarWidth: 228))
+			#expect(!SidebarHoverTracker.isInKeepOpenRegion(NSPoint(x: 309, y: 400), windowSize: size, sidebarWidth: 228))
+
+			await withDependencies { $0.continuousClock = clock } operation: {
+				let bg = NSView(frame: NSRect(origin: .zero, size: size))
+				let content = NSView()
+				let sidebarView = NSView()
+				let layout = SidebarContainerController(isPrivate: true)
+				var preventCollapse = false
+				layout.preventsHoverCollapse = { preventCollapse }
+				layout.install(in: bg, window: nil, contentHost: content, sidebarView: sidebarView)
+				layout.toggle(canAnimate: false)
+				#expect(layout.isSidebarCollapsed && !layout.isHoverSidebarVisible)
+
+				// 1. Stationary pointer opens after 80 ms.
+				layout.handlePointerMove(NSPoint(x: 3, y: 400), windowSize: size, isWindowActive: true, isFullScreen: false)
+				await clock.advance(by: .milliseconds(79))
+				#expect(!layout.isHoverSidebarVisible)
+				await clock.advance(by: .milliseconds(1))
+				#expect(layout.isHoverSidebarVisible)
+				#expect(layout.sidebarContainer.frame.minX == 5 && layout.sidebarContainer.frame.minY == 5)
+				#expect(layout.sidebarContainer.layer?.cornerRadius == 12 && layout.sidebarContainer.layer?.borderWidth == 1)
+
+				// 2. 75 pt exit tolerance keeps it open up to x = 308, closes immediately at x = 309 unless locked by UI interaction.
+				layout.handlePointerMove(NSPoint(x: 308, y: 400), windowSize: size, isWindowActive: true, isFullScreen: false)
+				#expect(layout.isHoverSidebarVisible)
+				preventCollapse = true
+				layout.handlePointerMove(NSPoint(x: 400, y: 400), windowSize: size, isWindowActive: true, isFullScreen: false)
+				#expect(layout.isHoverSidebarVisible)
+				preventCollapse = false
+				layout.handlePointerMove(NSPoint(x: 309, y: 400), windowSize: size, isWindowActive: true, isFullScreen: false)
+				#expect(!layout.isHoverSidebarVisible)
+
+				// 3. Entering, moving inside expanded [-20, 15] for 40 ms, then stopping opens at 120 ms total.
+				layout.handlePointerMove(NSPoint(x: 4, y: 400), windowSize: size, isWindowActive: true, isFullScreen: false)
+				await clock.advance(by: .milliseconds(40))
+				layout.handlePointerMove(NSPoint(x: 14, y: 420), windowSize: size, isWindowActive: true, isFullScreen: false)
+				await clock.advance(by: .milliseconds(79))
+				#expect(!layout.isHoverSidebarVisible)
+				await clock.advance(by: .milliseconds(1))
+				#expect(layout.isHoverSidebarVisible)
+				layout.hideHoverSidebar(animated: false)
+
+				// 4. Continuous vertical movement opens at 150 ms via the dwell timer.
+				layout.handlePointerMove(NSPoint(x: 2, y: 300), windowSize: size, isWindowActive: true, isFullScreen: false)
+				for step in 1...4 {
+					await clock.advance(by: .milliseconds(35))
+					layout.handlePointerMove(NSPoint(x: -5, y: CGFloat(300 + step * 20)), windowSize: size, isWindowActive: true, isFullScreen: false)
+					#expect(!layout.isHoverSidebarVisible)
+				}
+				await clock.advance(by: .milliseconds(10))
+				#expect(layout.isHoverSidebarVisible)
+				layout.hideHoverSidebar(animated: false)
+
+				// 5. Full-screen mode requires stopping (continuous movement past 150 ms does not open).
+				layout.handlePointerMove(NSPoint(x: 2, y: 300), windowSize: size, isWindowActive: true, isFullScreen: true)
+				for step in 1...6 {
+					await clock.advance(by: .milliseconds(40))
+					layout.handlePointerMove(NSPoint(x: 2, y: CGFloat(300 + step * 20)), windowSize: size, isWindowActive: true, isFullScreen: true)
+					#expect(!layout.isHoverSidebarVisible)
+				}
+				await clock.advance(by: .milliseconds(80))
+				#expect(layout.isHoverSidebarVisible)
+				layout.hideHoverSidebar(animated: false)
+
+				// 6. Leaving activation region before expiry cancels both timers; inactive window never arms.
+				layout.handlePointerMove(NSPoint(x: 2, y: 300), windowSize: size, isWindowActive: true, isFullScreen: false)
+				await clock.advance(by: .milliseconds(50))
+				layout.handlePointerMove(NSPoint(x: 25, y: 300), windowSize: size, isWindowActive: true, isFullScreen: false)
+				await clock.advance(by: .milliseconds(200))
+				#expect(!layout.isHoverSidebarVisible)
+
+				layout.handlePointerMove(NSPoint(x: 2, y: 300), windowSize: size, isWindowActive: false, isFullScreen: false)
+				await clock.advance(by: .milliseconds(200))
+				#expect(!layout.isHoverSidebarVisible)
+
+				// 7. Hover monitoring follows key-window lifecycle and recovers after closing and reopening the window.
+				final class KeyStateWindow: NSWindow {
+					var simulatedKey = false
+					override var isKeyWindow: Bool { simulatedKey }
+				}
+				let win = KeyStateWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+				win.isReleasedWhenClosed = false
+				let winBg = NSView(frame: NSRect(origin: .zero, size: size))
+				win.contentView = winBg
+				let winLayout = SidebarContainerController(isPrivate: true)
+				winLayout.install(in: winBg, window: win, contentHost: NSView(), sidebarView: NSView())
+				winLayout.toggle(canAnimate: false)
+				#expect(!winLayout.isMonitoringHover)
+
+				win.simulatedKey = true
+				winLayout.windowDidBecomeKey()
+				#expect(winLayout.isMonitoringHover)
+
+				win.simulatedKey = false
+				winLayout.windowDidResignKey()
+				#expect(!winLayout.isMonitoringHover)
+
+				win.simulatedKey = true
+				winLayout.windowDidBecomeKey()
+				#expect(winLayout.isMonitoringHover)
+
+				winLayout.showHoverSidebar(animated: false)
+				#expect(winLayout.isHoverSidebarVisible && winLayout.sidebarContainer.isFloating)
+				winLayout.windowWillClose()
+				#expect(!winLayout.isMonitoringHover && !winLayout.isHoverSidebarVisible && !winLayout.sidebarContainer.isFloating && winLayout.sidebarContainer.isHidden)
+
+				// Reopening the main window from the Dock restores hover monitoring when it becomes key again.
+				winLayout.windowDidBecomeKey()
+				#expect(winLayout.isMonitoringHover)
+				winLayout.windowWillClose()
+			}
+		}
+
+		@Test(.dependency(\.continuousClock, ContinuousClock()))
 		func `Space menu Rename Space edits header label inline with Done button, selection, cancel, and commit`() async throws {
 			let store = BrowserStore()
 			let workProfile = store.createProfile(name: "Work")
@@ -936,6 +1182,41 @@ extension CoreSuite.Store {
 			#expect(try hex(of: darkPalette.secondaryText) == "#E5E2E6")
 		}
 
+		@Test func `Mosaic Lite palette uses fixed Display P3 appearance gradients and address bar fills`() throws {
+			func expectP3(_ color: NSColor, hex expectedHex: String, alpha expectedAlpha: CGFloat) throws {
+				let c = try #require(color.usingColorSpace(.displayP3))
+				#expect(SpaceTheme.formatHexRGB(r: c.redComponent, g: c.greenComponent, b: c.blueComponent) == expectedHex)
+				#expect(abs(c.alphaComponent - expectedAlpha) < 0.001)
+			}
+			func expectCompositedP3(
+				_ color: NSColor, over top: (CGFloat, CGFloat, CGFloat, CGFloat), base: (CGFloat, CGFloat)
+			) throws {
+				let c = try #require(color.usingColorSpace(.displayP3))
+				let expectedAlpha = top.3 + base.1 * (1 - top.3)
+				let premul = { (v: CGFloat) in v / 255 * top.3 + base.0 * base.1 * (1 - top.3) }
+				#expect(abs(c.alphaComponent - expectedAlpha) < 0.001)
+				#expect(abs(c.redComponent * c.alphaComponent - premul(top.0)) < 0.001)
+				#expect(abs(c.greenComponent * c.alphaComponent - premul(top.1)) < 0.001)
+				#expect(abs(c.blueComponent * c.alphaComponent - premul(top.2)) < 0.001)
+			}
+
+			let light = SpacePalette.mosaicLite(isDark: false)
+			#expect(!light.isDark && light.grainOpacity == 0 && light.gradientLocations == [0, 0.75, 1])
+			try expectCompositedP3(light.gradientStops[0], over: (0xC8, 0xCA, 0xFE, 0.475), base: (1, 0.475))
+			try expectCompositedP3(light.gradientStops[1], over: (0xFF, 0xE6, 0xE6, 0.475), base: (1, 0.475))
+			#expect(light.gradientStops[2] == light.gradientStops[1])
+			try expectP3(light.pillFill, hex: "#0E0F10", alpha: 0.06)
+			try expectP3(light.pillHoverFill, hex: "#0E0F10", alpha: 0.10)
+
+			let dark = SpacePalette.mosaicLite(isDark: true)
+			#expect(dark.isDark && dark.grainOpacity == 0 && dark.gradientLocations == [0, 0.75, 1])
+			try expectCompositedP3(dark.gradientStops[0], over: (0x01, 0x02, 0x1E, 0.64), base: (0, 0.175))
+			try expectCompositedP3(dark.gradientStops[1], over: (0x17, 0x01, 0x1E, 0.64), base: (0, 0.175))
+			#expect(dark.gradientStops[2] == dark.gradientStops[1])
+			try expectP3(dark.pillFill, hex: "#FAFBFF", alpha: 0.10)
+			try expectP3(dark.pillHoverFill, hex: "#FAFBFF", alpha: 0.15)
+		}
+
 		@Test func `Folders interleave with pinned tabs, persist order, prevent cycles, and preserve navigable order`() throws {
 			let store = BrowserStore()
 			let spaceID = try #require(store.activeSpaceID)
@@ -1178,6 +1459,432 @@ extension CoreSuite.Store {
 			#expect(!page.favoritesGrid.isHidden)
 			page.endOutlineDrag()
 			#expect(!page.isDraggingOutlineItem && page.favoritesGrid.isHidden)
+		}
+
+		@Test func `Undo and redo revert tab and folder reorders, preserve edits, interleave with close-tab undo, and persist to SQLite`() throws {
+			let store = BrowserStore()
+			let spaceID = try #require(store.activeSpaceID)
+			let profileID = try #require(store.activeProfile?.id)
+
+			let folderA = try #require(store.createFolder(name: "Docs", in: spaceID))
+			let tab1 = try #require(store.openTab(url: URL(string: "https://one.example")!, title: "One", kind: .pinned, in: spaceID))
+			let folderB = try #require(store.createFolder(name: "Tools", in: spaceID))
+			let tab2 = try #require(store.openTab(url: URL(string: "https://two.example")!, title: "Two", kind: .pinned, in: spaceID))
+			let childTab = try #require(store.openTab(url: URL(string: "https://child.example")!, title: "Child", kind: .pinned, in: spaceID, folderID: folderB.id))
+			let fav1 = try #require(store.openTab(url: URL(string: "https://fav1.example")!, title: "Fav 1", kind: .favorite))
+			let fav2 = try #require(store.openTab(url: URL(string: "https://fav2.example")!, title: "Fav 2", kind: .favorite))
+			let today1 = try #require(store.openTab(url: URL(string: "https://today1.example")!, title: "Today 1", kind: .today, in: spaceID))
+			let today2 = try #require(store.openTab(url: URL(string: "https://today2.example")!, title: "Today 2", kind: .today, in: spaceID))
+
+			// Initial state has no undo/redo actions; no-op moves do not push entries.
+			#expect(store.undoActions.isEmpty && store.redoActions.isEmpty)
+			#expect(!store.moveFolder(folderA.id, parentFolderID: nil, at: 0))
+			store.moveTab(tab1.id, toKind: .pinned, spaceID: spaceID, folderID: nil, at: 1)
+			#expect(store.undoActions.isEmpty)
+
+			// Sequential folder and tab reorders (root reorder -> nest folder -> Today reorder -> Favorites reorder).
+			#expect(store.moveFolder(folderA.id, parentFolderID: nil, at: 2))
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tab1.id, folderB.id, folderA.id, tab2.id])
+			#expect(store.undoMenuTitle(isRedo: false) == "Undo Reorder")
+
+			#expect(store.moveFolder(folderA.id, parentFolderID: folderB.id, at: 0))
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: folderB.id).map(\.id), [folderA.id, childTab.id])
+
+			// Dropping tab2 in place even when root sortOrders have a gap ([tab1:0, folderB:1, tab2:3]) is a no-op.
+			let undoCountBeforeGapNoop = store.undoActions.count
+			store.moveTab(tab2.id, toKind: .pinned, spaceID: spaceID, folderID: nil, at: 2)
+			#expect(store.undoActions.count == undoCountBeforeGapNoop)
+
+			// Reorder Today and Favorites tabs.
+			store.moveTab(today2.id, toKind: .today, spaceID: spaceID, folderID: nil, at: 1)
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today1.id, today2.id])
+			store.moveTab(fav1.id, toKind: .favorite, spaceID: spaceID, folderID: nil, at: 1)
+			expectNoDifference(store.favorites(for: profileID).map(\.id), [fav2.id, fav1.id])
+
+			// Post-reorder non-layout edits survive undo and redo.
+			store.renameFolder(folderA.id, name: "Renamed Docs")
+			store.setFolderExpanded(folderA.id, isExpanded: false)
+			store.recordNavigation(tabID: today2.id, url: URL(string: "https://today2.example/nav")!, title: "Today 2 Nav", recordHistory: false)
+			store.renameTab(today2.id, customTitle: "Custom Today 2")
+			store.setMuted(today2.id, isMuted: true)
+
+			// Undo steps back in strict LIFO order: Favorites -> Today -> unnest folderA -> root order.
+			#expect(store.undoLastAction() != nil)
+			expectNoDifference(store.favorites(for: profileID).map(\.id), [fav1.id, fav2.id])
+			#expect(store.redoActions.count == 1)
+
+			#expect(store.undoLastAction() != nil)
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today2.id, today1.id])
+			#expect(store.tabs[id: today2.id]?.url == "https://today2.example/nav")
+			#expect(store.tabs[id: today2.id]?.customTitle == "Custom Today 2")
+			#expect(store.tabs[id: today2.id]?.isMuted == true)
+
+			#expect(store.undoLastAction() != nil)
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tab1.id, folderB.id, folderA.id, tab2.id])
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: folderB.id).map(\.id), [childTab.id])
+			#expect(store.folders[id: folderA.id]?.name == "Renamed Docs")
+			#expect(store.folders[id: folderA.id]?.isExpanded == false)
+
+			#expect(store.undoLastAction() != nil)
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [folderA.id, tab1.id, folderB.id, tab2.id])
+			#expect(store.undoActions.isEmpty && store.redoActions.count == 4)
+
+			// Reverted order persists across SQLite reload.
+			let reloaded = BrowserStore(database: store.database)
+			expectNoDifference(reloaded.pinnedItems(in: spaceID).map(\.id), [folderA.id, tab1.id, folderB.id, tab2.id])
+			expectNoDifference(reloaded.todayTabs(in: spaceID).map(\.id), [today2.id, today1.id])
+			expectNoDifference(reloaded.favorites(for: profileID).map(\.id), [fav1.id, fav2.id])
+
+			// Redo replays all 4 steps in exact forward order and persists to SQLite, preserving post-reorder edits.
+			#expect(store.redoLastAction() != nil)
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tab1.id, folderB.id, folderA.id, tab2.id])
+			#expect(store.redoLastAction() != nil)
+			expectNoDifference(store.pinnedItems(in: spaceID, folderID: folderB.id).map(\.id), [folderA.id, childTab.id])
+			#expect(store.redoLastAction() != nil)
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today1.id, today2.id])
+			#expect(store.redoLastAction() != nil)
+			expectNoDifference(store.favorites(for: profileID).map(\.id), [fav2.id, fav1.id])
+			#expect(store.redoActions.isEmpty && store.undoActions.count == 4)
+			#expect(store.folders[id: folderA.id]?.name == "Renamed Docs")
+			#expect(store.tabs[id: today2.id]?.customTitle == "Custom Today 2")
+
+			let reloadedAfterRedo = BrowserStore(database: store.database)
+			expectNoDifference(reloadedAfterRedo.pinnedItems(in: spaceID, folderID: folderB.id).map(\.id), [folderA.id, childTab.id])
+			expectNoDifference(reloadedAfterRedo.todayTabs(in: spaceID).map(\.id), [today1.id, today2.id])
+			expectNoDifference(reloadedAfterRedo.favorites(for: profileID).map(\.id), [fav2.id, fav1.id])
+
+			// Undo back to clean baseline so subsequent sections start from known order.
+			for _ in 0..<4 { #expect(store.undoLastAction() != nil) }
+			#expect(store.undoActions.isEmpty && store.redoActions.count == 4)
+
+			// A new reorder clears the redo stack (standard undo/redo branching).
+			store.moveTab(today1.id, toKind: .pinned, spaceID: spaceID, folderID: folderA.id, at: 0)
+			#expect(store.redoActions.isEmpty)
+			#expect(store.tabs[id: today1.id]?.kind == .pinned && store.tabs[id: today1.id]?.folderID == folderA.id && store.tabs[id: today1.id]?.pinnedURL != nil)
+			store.moveTab(today1.id, toKind: .favorite, spaceID: spaceID, folderID: nil, at: 0)
+			#expect(store.tabs[id: today1.id]?.kind == .favorite && store.tabs[id: today1.id]?.spaceID == nil)
+
+			// Cross-section undo and redo restore kind, spaceID, folderID, and pinnedURL (including drifted pinnedURL) cleanly.
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: today1.id]?.kind == .pinned && store.tabs[id: today1.id]?.spaceID == spaceID && store.tabs[id: today1.id]?.folderID == folderA.id)
+			#expect(store.redoLastAction() != nil)
+			#expect(store.tabs[id: today1.id]?.kind == .favorite && store.tabs[id: today1.id]?.spaceID == nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: today1.id]?.kind == .today && store.tabs[id: today1.id]?.folderID == nil && store.tabs[id: today1.id]?.pinnedURL == nil)
+
+			// Unpinning a drifted pinned tab and undoing restores its original pinnedURL rather than the drifted URL.
+			store.recordNavigation(tabID: tab1.id, url: URL(string: "https://one.example/drifted")!, title: "One Drifted", recordHistory: false)
+			store.moveTab(tab1.id, toKind: .today, spaceID: spaceID, folderID: nil, at: 0)
+			#expect(store.tabs[id: tab1.id]?.kind == .today && store.tabs[id: tab1.id]?.pinnedURL == nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: tab1.id]?.kind == .pinned && store.tabs[id: tab1.id]?.pinnedURL == "https://one.example" && store.tabs[id: tab1.id]?.url == "https://one.example/drifted")
+			#expect(store.redoLastAction() != nil)
+			#expect(store.tabs[id: tab1.id]?.kind == .today && store.tabs[id: tab1.id]?.pinnedURL == nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: tab1.id]?.kind == .pinned && store.tabs[id: tab1.id]?.pinnedURL == "https://one.example")
+
+			// Interleaving close-tab and reorder: Cmd+Shift+T (undoLastClose) skips newer reorders; Cmd+Z (undoLastAction) is strict LIFO.
+			_ = store.closeTab(today1.id)
+			#expect(store.redoActions.isEmpty)
+			#expect(store.undoMenuTitle(isRedo: false) == "Undo Close Tab")
+			#expect(store.moveFolder(folderA.id, parentFolderID: nil, at: 1))
+			#expect(store.undoMenuTitle(isRedo: false) == "Undo Reorder")
+
+			#expect(store.undoLastClose().map(\.id) == [today1.id])
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tab1.id, folderA.id, folderB.id, tab2.id])
+			#expect(store.undoMenuTitle(isRedo: false) == "Undo Reorder")
+
+			#expect(store.undoLastAction() != nil)
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [folderA.id, tab1.id, folderB.id, tab2.id])
+			#expect(store.undoActions.isEmpty)
+
+			// Reorder followed by close: Cmd+Z reopens the closed tab first, then reverts the reorder; Shift+Cmd+Z replays both.
+			store.moveTab(today1.id, toKind: .today, spaceID: spaceID, folderID: nil, at: 0)
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today1.id, today2.id])
+			_ = store.closeTab(today1.id)
+			#expect(store.tabs[id: today1.id] == nil)
+			if case let .restoreTabs(restored, _) = store.undoLastAction() {
+				#expect(restored.map(\.id) == [today1.id])
+			} else {
+				Issue.record("Expected first Cmd+Z to reopen the closed tab")
+			}
+			#expect(store.undoMenuTitle(isRedo: true) == "Redo Close Tab")
+			#expect(store.undoLastAction() != nil)
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today2.id, today1.id])
+			#expect(store.undoMenuTitle(isRedo: true) == "Redo Reorder")
+
+			// Redo replays the reorder, then redoes closing today1; undo reopens it again.
+			#expect(store.redoLastAction() != nil)
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today1.id, today2.id])
+			#expect(store.undoMenuTitle(isRedo: true) == "Redo Close Tab")
+			if case let .closeTabs(reclosedIDs) = store.redoLastAction() {
+				#expect(reclosedIDs == [today1.id])
+			} else {
+				Issue.record("Expected Shift+Cmd+Z to redo closing today1")
+			}
+			#expect(store.tabs[id: today1.id] == nil)
+			#expect(store.undoMenuTitle(isRedo: false) == "Undo Close Tab")
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: today1.id] != nil)
+			#expect(store.undoLastAction() != nil)
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today2.id, today1.id])
+
+			// Cmd+D (setTabKind) pushes onto undo/redo stack and preserves folder + drifted pinnedURL.
+			store.setTabKind(childTab.id, kind: .today)
+			#expect(store.tabs[id: childTab.id]?.kind == .today && store.tabs[id: childTab.id]?.folderID == nil && store.tabs[id: childTab.id]?.pinnedURL == nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: childTab.id]?.kind == .pinned && store.tabs[id: childTab.id]?.folderID == folderB.id && store.tabs[id: childTab.id]?.pinnedURL == "https://child.example")
+			#expect(store.redoLastAction() != nil)
+			#expect(store.tabs[id: childTab.id]?.kind == .today && store.tabs[id: childTab.id]?.folderID == nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: childTab.id]?.kind == .pinned && store.tabs[id: childTab.id]?.folderID == folderB.id)
+
+			store.setTabKind(today2.id, kind: .pinned)
+			#expect(store.tabs[id: today2.id]?.kind == .pinned)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: today2.id]?.kind == .today)
+			#expect(store.redoLastAction() != nil)
+			#expect(store.tabs[id: today2.id]?.kind == .pinned)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: today2.id]?.kind == .today)
+			store.redoActions.removeAll()
+
+			// Editing space metadata preserves deeper undo entries whose target tab is temporarily closed.
+			store.setTabKind(today2.id, kind: .pinned)
+			_ = store.closeTab(today2.id, forceDelete: true)
+			store.updateSpace(spaceID, name: "Renamed")
+			#expect(store.undoLastAction() != nil && store.tabs[id: today2.id]?.kind == .pinned)
+			#expect(store.undoLastAction() != nil && store.tabs[id: today2.id]?.kind == .today)
+			store.redoActions.removeAll()
+
+			// Cross-profile moveTabToSpace prunes stale old-profile moveTab undo entries.
+			let otherProfile = store.createProfile(name: "Other")
+			let otherSpace = try #require(store.createSpace(name: "Other Space", iconName: "🧪", profileID: otherProfile.id))
+			store.selectSpace(spaceID)
+			store.moveTab(today1.id, toKind: .today, spaceID: spaceID, folderID: nil, at: 0)
+			#expect(!store.undoActions.isEmpty)
+			#expect(store.moveTabToSpace(today1.id, spaceID: otherSpace.id, select: false))
+			#expect(store.undoActions.isEmpty)
+			#expect(store.moveTabToSpace(today1.id, spaceID: spaceID, select: false))
+			store.deleteSpace(otherSpace.id)
+			#expect(store.deleteProfile(otherProfile.id))
+
+			// Cross-space reorder undo/redo switches back to the affected space; deleting a space prunes both stacks.
+			let workSpace = try #require(store.createSpace(name: "Work", iconName: "💼"))
+			#expect(!store.moveTabToSpace(today1.id, spaceID: workSpace.id, select: true))
+			#expect(store.tabs[id: today1.id]?.spaceID == workSpace.id && store.activeSpaceID == workSpace.id)
+			#expect(store.undoLastAction() != nil && store.tabs[id: today1.id]?.spaceID == spaceID && store.activeSpaceID == spaceID)
+			#expect(store.redoLastAction() != nil && store.tabs[id: today1.id]?.spaceID == workSpace.id && store.activeSpaceID == workSpace.id)
+			#expect(store.undoLastAction() != nil && store.tabs[id: today1.id]?.spaceID == spaceID)
+			store.redoActions.removeAll()
+			let workF1 = try #require(store.createFolder(name: "W1", in: workSpace.id))
+			let workF2 = try #require(store.createFolder(name: "W2", in: workSpace.id))
+			#expect(store.moveFolder(workF2.id, parentFolderID: nil, at: 0))
+			store.selectSpace(spaceID)
+			#expect(store.activeSpaceID == spaceID)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.activeSpaceID == workSpace.id)
+			expectNoDifference(store.pinnedItems(in: workSpace.id).map(\.id), [workF1.id, workF2.id])
+			store.selectSpace(spaceID)
+			#expect(store.redoLastAction() != nil)
+			#expect(store.activeSpaceID == workSpace.id)
+			expectNoDifference(store.pinnedItems(in: workSpace.id).map(\.id), [workF2.id, workF1.id])
+
+			#expect(store.undoLastAction() != nil)
+			#expect(!store.redoActions.isEmpty)
+			store.deleteSpace(workSpace.id)
+			#expect(store.undoMenuTitle(isRedo: false) == nil && store.undoMenuTitle(isRedo: true) == nil)
+			#expect(store.undoLastAction() == nil && store.redoLastAction() == nil)
+
+			// Deleting a folder invalidates stale undo and redo entries referencing the deleted folder as item or target.
+			#expect(store.moveFolder(folderA.id, parentFolderID: folderB.id, at: 0))
+			store.deleteFolder(folderB.id) // recursively removes folderA and unwraps childTab to root
+			#expect(store.folders[id: folderA.id] == nil && store.folders[id: folderB.id] == nil)
+			#expect(store.tabs[id: childTab.id]?.folderID == nil)
+			#expect(store.undoMenuTitle(isRedo: false) == nil && store.undoLastAction() == nil)
+
+			let empty1 = try #require(store.createFolder(name: "E1", in: spaceID))
+			let empty2 = try #require(store.createFolder(name: "E2", in: spaceID))
+			#expect(store.moveFolder(empty2.id, parentFolderID: empty1.id, at: 0))
+			#expect(store.undoLastAction() != nil && store.undoMenuTitle(isRedo: true) == "Redo Reorder")
+			store.deleteFolder(empty1.id)
+			#expect(store.undoMenuTitle(isRedo: false) == nil && store.undoMenuTitle(isRedo: true) == nil)
+			#expect(store.undoLastAction() == nil && store.redoLastAction() == nil)
+
+			// Private store supports in-memory reorder undo and redo.
+			let privateStore = BrowserStore.makePrivate(initialURL: URL(string: "https://private1.example")!)
+			let pSpaceID = try #require(privateStore.activeSpaceID)
+			let pTab1 = try #require(privateStore.todayTabs(in: pSpaceID).first)
+			let pTab2 = try #require(privateStore.openTab(url: URL(string: "https://private2.example")!, kind: .today, in: pSpaceID))
+			expectNoDifference(privateStore.todayTabs(in: pSpaceID).map(\.id), [pTab2.id, pTab1.id])
+			privateStore.moveTab(pTab2.id, toKind: .today, spaceID: pSpaceID, folderID: nil, at: 1)
+			expectNoDifference(privateStore.todayTabs(in: pSpaceID).map(\.id), [pTab1.id, pTab2.id])
+			#expect(privateStore.undoLastAction() != nil)
+			expectNoDifference(privateStore.todayTabs(in: pSpaceID).map(\.id), [pTab2.id, pTab1.id])
+			#expect(privateStore.redoLastAction() != nil)
+			expectNoDifference(privateStore.todayTabs(in: pSpaceID).map(\.id), [pTab1.id, pTab2.id])
+		}
+
+		@Test func `Sidebar drag-and-drop reorders animate via reorder transition on undo and redo, and Edit menu wires smartRedo`() throws {
+			let menuController = MainMenuController { _ in MainMenuContext() }
+			let editMenu = try #require(menuController.mainMenu.items.first { $0.title == "Edit" }?.submenu)
+			let undoItem = try #require(editMenu.items.first { $0.title == "Undo" })
+			let redoItem = try #require(editMenu.items.first { $0.title == "Redo" })
+			#expect(AppAction(sender: undoItem) == .smartUndo && undoItem.keyEquivalent == "z")
+			#expect(AppAction(sender: redoItem) == .smartRedo && redoItem.keyEquivalent == "Z" && redoItem.keyEquivalentModifierMask == [.command, .shift])
+
+			let store = BrowserStore()
+			let spaceID = try #require(store.activeSpaceID)
+
+			let folder = try #require(store.createFolder(name: "Docs", in: spaceID))
+			let tab1 = try #require(store.openTab(url: URL(string: "https://one.example")!, title: "One", kind: .pinned, in: spaceID))
+			let tab2 = try #require(store.openTab(url: URL(string: "https://two.example")!, title: "Two", kind: .pinned, in: spaceID))
+			let today1 = try #require(store.openTab(url: URL(string: "https://t1.example")!, title: "T1", kind: .today, in: spaceID))
+			let today2 = try #require(store.openTab(url: URL(string: "https://t2.example")!, title: "T2", kind: .today, in: spaceID))
+
+			let sidebar = SidebarViewController(store: store, adblockManager: AdblockManager())
+			let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 228, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+			window.isReleasedWhenClosed = false
+			window.contentViewController = sidebar
+			sidebar.view.frame = NSRect(x: 0, y: 0, width: 228, height: 700)
+			sidebar.view.layoutSubtreeIfNeeded()
+			defer { window.close() }
+
+			let page = try #require(sidebar.view.recursiveSubviews.compactMap { $0 as? SpacePageView }.first)
+			page.reloadOutline(animated: false)
+
+			func rootKinds() -> [SidebarNode.Kind] {
+				(0..<page.outlineView(page.outlineView, numberOfChildrenOfItem: nil)).compactMap {
+					(page.outlineView(page.outlineView, child: $0, ofItem: nil) as? SidebarNode)?.kind
+				}
+			}
+			func makeDragInfo(type: NSPasteboard.PasteboardType, id: UUID) -> MockDraggingInfo {
+				let pb = NSPasteboard.withUniqueName()
+				pb.clearContents()
+				pb.setString(id.uuidString, forType: type)
+				return MockDraggingInfo(pasteboard: pb)
+			}
+
+			let initialKinds: [SidebarNode.Kind] = [.folder(folder.id), .tab(tab1.id), .tab(tab2.id), .divider, .newTabButton, .tab(today2.id), .tab(today1.id)]
+			expectNoDifference(rootKinds(), initialKinds)
+
+			// Drag folder to bottom of pinned items, then drag today2 below today1.
+			#expect(page.outlineView(page.outlineView, acceptDrop: makeDragInfo(type: mosaicFolderDragPasteboardType, id: folder.id), item: nil, childIndex: 3))
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [tab1.id, tab2.id, folder.id])
+
+			let newTabIdx = try #require(rootKinds().firstIndex(of: .newTabButton))
+			#expect(page.outlineView(page.outlineView, acceptDrop: makeDragInfo(type: mosaicTabDragPasteboardType, id: today2.id), item: nil, childIndex: newTabIdx + 3))
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today1.id, today2.id])
+			#expect(store.undoMenuTitle(isRedo: false) == "Undo Reorder")
+
+			// detectTransition returns .reorder for same-space reorder transitions.
+			let beforeStruct = SpacePageView.OutlineStructure(spaceID: spaceID, isPinnedExpanded: true, rootKinds: rootKinds(), childKinds: [:], folderStates: [:])
+			let afterStruct = SpacePageView.OutlineStructure(spaceID: spaceID, isPinnedExpanded: true, rootKinds: initialKinds, childKinds: [:], folderStates: [:])
+			#expect(SpacePageView.detectTransition(from: beforeStruct, to: afterStruct, pending: .reorder) == .reorder)
+
+			// First undo reverts Today tab order and schedules the .reorder transition.
+			sidebar.performBrowserUndo(isRedo: false)
+			#expect(page.pendingOutlineTransition == .reorder)
+			page.reloadOutline(animated: true)
+			#expect(page.pendingOutlineTransition == nil)
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today2.id, today1.id])
+			expectNoDifference(rootKinds(), [.tab(tab1.id), .tab(tab2.id), .folder(folder.id), .divider, .newTabButton, .tab(today2.id), .tab(today1.id)])
+			#expect(store.redoActions.count == 1)
+
+			// Redo swaps Today tabs back and schedules the .reorder transition.
+			sidebar.performBrowserUndo(isRedo: true)
+			#expect(page.pendingOutlineTransition == .reorder)
+			page.reloadOutline(animated: true)
+			expectNoDifference(store.todayTabs(in: spaceID).map(\.id), [today1.id, today2.id])
+			expectNoDifference(rootKinds(), [.tab(tab1.id), .tab(tab2.id), .folder(folder.id), .divider, .newTabButton, .tab(today1.id), .tab(today2.id)])
+
+			// Undo twice returns both Today tabs and the folder to their initial order.
+			sidebar.performBrowserUndo(isRedo: false)
+			page.reloadOutline(animated: false)
+			sidebar.performBrowserUndo(isRedo: false)
+			#expect(page.pendingOutlineTransition == .reorder)
+			page.reloadOutline(animated: false)
+			expectNoDifference(store.pinnedItems(in: spaceID).map(\.id), [folder.id, tab1.id, tab2.id])
+			expectNoDifference(rootKinds(), initialKinds)
+			#expect(store.undoActions.isEmpty && store.redoActions.count == 2)
+		}
+
+		@Test func `Undo close tab only activates the reopened tab if it was active when closed`() throws {
+			let store = BrowserStore()
+			let spaceID = try #require(store.activeSpaceID)
+
+			let pinned = try #require(store.openTab(url: URL(string: "https://pinned.example")!, title: "Pinned", kind: .pinned, in: spaceID))
+			let first = try #require(store.openTab(url: URL(string: "https://one.example")!, title: "One", kind: .today, in: spaceID))
+			let second = try #require(store.openTab(url: URL(string: "https://two.example")!, title: "Two", kind: .today, in: spaceID))
+			_ = try #require(store.openTab(url: URL(string: "https://three.example")!, title: "Three", kind: .today, in: spaceID))
+			store.selectTab(second.id)
+			#expect(store.activeTabID == second.id)
+
+			// Closing an inactive tab and pressing Cmd+Z reopens it without stealing focus.
+			_ = store.closeTab(first.id)
+			#expect(store.activeTabID == second.id && store.tabs[id: first.id] == nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: first.id] != nil)
+			#expect(store.activeTabID == second.id && store.spaces[id: spaceID]?.activeTabID == second.id)
+
+			// Closing the active tab and pressing Cmd+Z reopens and reactivates it.
+			_ = store.closeTab(second.id)
+			#expect(store.activeTabID != second.id && store.tabs[id: second.id] == nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: second.id] != nil)
+			#expect(store.activeTabID == second.id && store.spaces[id: spaceID]?.activeTabID == second.id)
+
+			// Clear Today with a Today tab active reactivates that exact Today tab on undo, and Shift+Cmd+Z re-clears them.
+			_ = store.clearToday(in: spaceID)
+			#expect(store.todayTabs(in: spaceID).isEmpty && store.activeTabID == nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.todayTabs(in: spaceID).count == 3 && store.activeTabID == second.id)
+			#expect(store.undoMenuTitle(isRedo: true) == "Redo Close Tab")
+			#expect(store.redoLastAction() != nil)
+			#expect(store.todayTabs(in: spaceID).isEmpty && store.activeTabID == nil)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.todayTabs(in: spaceID).count == 3 && store.activeTabID == second.id)
+
+			// Auto-archiving expired tabs invalidates stale redo close-tab entries referencing the archived tabs.
+			#expect(store.undoMenuTitle(isRedo: true) == "Redo Close Tab")
+			let stale = store.now.addingTimeInterval(-24 * 3600)
+			for tab in store.todayTabs(in: spaceID) {
+				store.updateTab(tab.id) { $0.lastActivatedAt = stale; $0.createdAt = stale }
+			}
+			store.selectTab(pinned.id)
+			#expect(store.archiveExpiredTodayTabs().count == 3)
+			#expect(store.undoMenuTitle(isRedo: true) == nil && store.redoLastAction() == nil)
+
+			// Restore fresh Today tabs for the remaining assertions.
+			let fresh1 = try #require(store.openTab(url: URL(string: "https://one.example")!, title: "One", kind: .today, in: spaceID, select: false))
+			let fresh2 = try #require(store.openTab(url: URL(string: "https://two.example")!, title: "Two", kind: .today, in: spaceID, select: false))
+			let fresh3 = try #require(store.openTab(url: URL(string: "https://three.example")!, title: "Three", kind: .today, in: spaceID, select: false))
+			_ = (fresh1, fresh2)
+
+			// Clear Today while a pinned tab is active reopens Today tabs without stealing focus from the pinned tab.
+			store.selectTab(pinned.id)
+			_ = store.clearToday(in: spaceID)
+			#expect(store.activeTabID == pinned.id)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.todayTabs(in: spaceID).count == 3)
+			#expect(store.activeTabID == pinned.id && store.spaces[id: spaceID]?.activeTabID == pinned.id)
+
+			// Closing an inactive tab in space A, switching to space B, and undoing reopens it without stealing space/tab focus.
+			let workSpace = try #require(store.createSpace(name: "Work", iconName: "💼"))
+			let workTab = try #require(store.openTab(url: URL(string: "https://work.example")!, title: "Work", kind: .today, in: workSpace.id))
+			store.selectSpace(spaceID)
+			store.selectTab(fresh2.id)
+			_ = store.closeTab(fresh3.id)
+			store.selectSpace(workSpace.id)
+			#expect(store.activeSpaceID == workSpace.id && store.activeTabID == workTab.id)
+			#expect(store.undoLastAction() != nil)
+			#expect(store.tabs[id: fresh3.id] != nil)
+			#expect(store.activeSpaceID == workSpace.id && store.activeTabID == workTab.id)
+			// Redoing the inactive tab close from another space removes it without stealing focus from Space B.
+			#expect(store.redoLastAction() != nil)
+			#expect(store.tabs[id: fresh3.id] == nil)
+			#expect(store.activeSpaceID == workSpace.id && store.activeTabID == workTab.id)
 		}
 	}
 }

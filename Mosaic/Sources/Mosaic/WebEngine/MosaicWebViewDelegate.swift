@@ -200,8 +200,15 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		if let result = await runSingleUnloadProbe(interactive: interactive) {
 			return result
 		}
-		// WebKit threw 'The WKWebView is suspended' — resume once and retry.
+		// WebKit threw 'The WKWebView is suspended' — resume once, wait for the WebContent
+		// main thread to finish post-resume thaw work, and retry.
 		guard await webView.resumePage(), !canSkipBeforeUnloadCheck else { return true }
+		_ = await withTimeout(.milliseconds(500)) { [weak webView] () -> Bool? in
+			guard let webView, !webView.isClosedPage else { return nil }
+			_ = try? await webView.evaluateJavaScript("0", in: nil, contentWorld: .defaultClient)
+			return true
+		}
+		guard !canSkipBeforeUnloadCheck else { return true }
 		guard pendingUnloadProbe == nil, !isShowingBeforeUnloadPrompt else { return false }
 		return await runSingleUnloadProbe(interactive: interactive) ?? true
 	}

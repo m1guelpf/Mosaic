@@ -47,6 +47,11 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		var controller: WKWebExtensionController?
 		var webStoreBridge: ChromeWebStoreBridge?
 		var lastCompatCaps: [String: Set<String>] = [:]
+		var startTask: Task<Void, Never>?
+
+		var isActive: Bool {
+			controller != nil || startTask != nil
+		}
 	}
 
 	@ObservationIgnored weak var browserHost: (any ExtensionBrowserHost)? {
@@ -66,7 +71,6 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	@ObservationIgnored private var profileIDByController: [ObjectIdentifier: UUID] = [:]
 	@ObservationIgnored private var runtimes: [UUID: ExtensionRuntime] = [:]
 	@ObservationIgnored private var activePopupPopover: NSPopover?
-	@ObservationIgnored private var startTask: Task<Void, Never>?
 
 	init(
 		storageRoot: URL? = nil,
@@ -92,6 +96,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 
 	func attach(to configuration: WKWebViewConfiguration, profileID: UUID, isPrivate: Bool) {
 		configuration.webExtensionController = controller(for: profileID)
+		start(profileID: profileID)
 		configuration.userContentController.addUserScript(ExtensionCompatScript.embeddedExtensionFrameUserScript)
 		if !isPrivate {
 			let bridge = profiles[profileID]?.webStoreBridge ?? {
@@ -104,8 +109,17 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	}
 
 	func stop() {
-		startTask?.cancel()
-		startTask = nil
+		for (profileID, runtime) in profiles {
+			runtime.startTask?.cancel()
+			runtime.controller?.delegate = nil
+			windowRegistry.removeProfile(profileID)
+		}
+		for runtime in runtimes.values {
+			if let obs = runtime.errorObserver { NotificationCenter.default.removeObserver(obs) }
+		}
+		runtimes.removeAll()
+		profiles.removeAll()
+		profileIDByController.removeAll()
 		compatBridge.stop()
 		nativeMessaging.disconnectAll(immediate: true)
 	}
@@ -137,6 +151,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 
 	func registerPrivateWindow(host: any ExtensionBrowserHost, sourceProfileID: UUID, privateProfileID: UUID) {
 		windowRegistry.registerPrivateWindow(host: host, sourceProfileID: sourceProfileID, privateProfileID: privateProfileID, controller: controller(for: sourceProfileID))
+		start(profileID: sourceProfileID)
 	}
 
 	func unregisterPrivateWindow(privateProfileID: UUID) {
@@ -218,29 +233,56 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		return controller
 	}
 
-	func start() {
-		guard startTask == nil else { return }
-		startTask = Task { @MainActor [weak self] in
+	func hasLoadedController(for profileID: UUID) -> Bool {
+		profiles[profileID]?.controller != nil
+	}
+
+	static func injectedContentCount(in manifest: [String: Any]) -> Int {
+		guard let scripts = manifest["content_scripts"] as? [[String: Any]] else { return 0 }
+		return scripts.reduce(0) { total, entry in
+			total + ((entry["css"] as? [Any])?.count ?? 0) + ((entry["js"] as? [Any])?.count ?? 0)
+		}
+	}
+
+	func start(profileID: UUID) {
+		guard profiles[profileID]?.startTask == nil else { return }
+		let enabled = installed.filter { $0.profileID == profileID && $0.isEnabled }
+		guard !enabled.isEmpty else {
+			profiles[profileID, default: ProfileRuntime()].startTask = Task {}
+			return
+		}
+		profiles[profileID, default: ProfileRuntime()].startTask = Task { @MainActor [weak self] in
 			guard let self else { return }
-			defer { self.startTask = nil }
-			let prefetched: [(InstalledExtension, Task<WKWebExtension, any Error>)] = installed.filter(\.isEnabled).compactMap { record in
+			let prefetched: [(InstalledExtension, Task<WKWebExtension, any Error>)] = enabled.compactMap { record in
 				guard runtimes[record.id]?.context == nil, let dirURL = extensionDirectory(for: record.folderName) else { return nil }
 				return (record, Task { @MainActor in try await Self.loadExtensionBundle(for: record, at: dirURL) })
 			}
-			var profilesToSync: Set<UUID> = []
+			defer { prefetched.forEach { $0.1.cancel() } }
+			var loaded: [(InstalledExtension, Result<WKWebExtension, any Error>, Int)] = []
 			for (record, task) in prefetched {
-				guard !Task.isCancelled else {
-					prefetched.forEach { $0.1.cancel() }
-					return
-				}
-				if await loadIntoController(record, prefetched: task, syncCompat: false), record.manifestMeta.needsCompatBridge {
-					profilesToSync.insert(record.profileID)
+				guard !Task.isCancelled else { return }
+				let result = await task.result
+				let weight = (try? result.get()).map { Self.injectedContentCount(in: $0.manifest) } ?? -1
+				loaded.append((record, result, weight))
+			}
+			guard !Task.isCancelled else { return }
+			// Load content-script-heavy extensions first so later-spawning background processes
+			// receive prior scripts/styles in one WebPageCreationParameters IPC instead of individual updates.
+			var needsCompatSync = false
+			for (record, bundle, _) in loaded.sorted(by: { $0.2 > $1.2 }) where !Task.isCancelled {
+				if attachLoaded(bundle, for: record, syncCompat: false), record.manifestMeta.needsCompatBridge {
+					needsCompatSync = true
 				}
 			}
 			guard !Task.isCancelled else { return }
-			profilesToSync.forEach { syncCompatUserScripts(for: $0) }
+			if needsCompatSync { syncCompatUserScripts(for: profileID) }
 			bumpAllRevisions()
 		}
+	}
+
+	func ensureStarted(profileID: UUID) async {
+		start(profileID: profileID)
+		await profiles[profileID]?.startTask?.value
 	}
 
 	@discardableResult
@@ -295,7 +337,14 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	func setEnabled(_ extensionID: UUID, isEnabled: Bool) async {
 		updateRecord(extensionID, bumpAction: false) { $0.isEnabled = isEnabled }
 		if isEnabled, let record = installed[id: extensionID] {
-			await loadIntoController(record)
+			if let task = profiles[record.profileID]?.startTask {
+				await task.value
+			}
+			if profiles[record.profileID]?.isActive == true,
+			   let current = installed[id: extensionID], current.isEnabled
+			{
+				await loadIntoController(current)
+			}
 		} else {
 			unloadFromController(extensionID)
 		}
@@ -344,6 +393,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	}
 
 	func removeProfile(_ profileID: UUID) {
+		profiles[profileID]?.startTask?.cancel()
 		for record in installed where record.profileID == profileID {
 			purgeExtension(id: record.id, folderName: record.folderName, syncCompat: false)
 		}
@@ -390,10 +440,6 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		activePopupPopover = popover
 		action.hasUnreadBadgeText = false
 		actionRevision &+= 1
-	}
-
-	func optionsPageURL(for extensionID: UUID) -> URL? {
-		runtimes[extensionID]?.context?.optionsPageURL
 	}
 
 	func preloadMetadata(for profileID: UUID) async {
@@ -507,8 +553,15 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	}
 
 	@discardableResult
-	func openOptionsPage(for extensionID: UUID) -> Bool {
-		guard let ctx = runtimes[extensionID]?.context, let record = installed[id: extensionID] else { return false }
+	func openOptionsPage(for extensionID: UUID) async -> Bool {
+		guard let record = installed[id: extensionID], record.isEnabled else { return false }
+		if runtimes[extensionID]?.context == nil {
+			await ensureStarted(profileID: record.profileID)
+			if runtimes[extensionID]?.context == nil {
+				await loadIntoController(record)
+			}
+		}
+		guard let ctx = runtimes[extensionID]?.context else { return false }
 		return openOptionsPage(for: ctx, profileID: record.profileID)
 	}
 
@@ -534,20 +587,23 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	}
 
 	@discardableResult
-	private func loadIntoController(_ record: InstalledExtension, prefetched: Task<WKWebExtension, any Error>? = nil, syncCompat: Bool = true) async -> Bool {
+	private func loadIntoController(_ record: InstalledExtension, syncCompat: Bool = true) async -> Bool {
 		guard runtimes[record.id]?.context == nil, let dirURL = extensionDirectory(for: record.folderName) else { return false }
+		let result: Result<WKWebExtension, any Error>
+		do { result = .success(try await Self.loadExtensionBundle(for: record, at: dirURL)) }
+		catch { result = .failure(error) }
+		return attachLoaded(result, for: record, syncCompat: syncCompat)
+	}
+
+	@discardableResult
+	private func attachLoaded(_ bundle: Result<WKWebExtension, any Error>, for record: InstalledExtension, syncCompat: Bool) -> Bool {
+		guard !Task.isCancelled, runtimes[record.id]?.context == nil, installed[id: record.id]?.isEnabled == true else { return false }
 		do {
-			let ext = if let prefetched {
-				try await prefetched.value
-			} else {
-				try await Self.loadExtensionBundle(for: record, at: dirURL)
-			}
-			guard runtimes[record.id]?.context == nil, installed[id: record.id]?.isEnabled == true else { return false }
+			let ext = try bundle.get()
 			runtimeErrors.removeValue(forKey: record.id)
 			try attachWebExtension(ext, for: record, syncCompat: syncCompat)
 			return true
 		} catch {
-			guard runtimes[record.id]?.context == nil, installed[id: record.id]?.isEnabled == true else { return false }
 			runtimeErrors[record.id] = error.localizedDescription
 			logger.error("Failed to load extension \(record.name): \(error.localizedDescription)")
 			return false

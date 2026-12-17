@@ -79,7 +79,7 @@ final class MainMenuController: NSObject, NSMenuDelegate {
 		findItem.setVisibleImage(NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Find"))
 		_ = Self.build(editMenu, [
 			AppAction.smartUndo.makeMenuItem("Undo", key: "z"),
-			Self.sys("Redo", Selector(("redo:")), "Z", [.command, .shift]), .separator(),
+			AppAction.smartRedo.makeMenuItem("Redo", key: "Z", modifiers: [.command, .shift]), .separator(),
 			Self.sys("Cut", #selector(NSText.cut(_:)), "x"),
 			Self.sys("Copy", #selector(NSText.copy(_:)), "c"),
 			PageAction.copyURL.makeMenuItem("Copy URL", key: "C", modifiers: [.command, .shift]),

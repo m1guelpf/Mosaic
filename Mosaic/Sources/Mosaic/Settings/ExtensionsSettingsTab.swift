@@ -185,8 +185,8 @@ private struct ExtensionDetailSheet: View {
 
 						if details.hasOptionsPage {
 							LabeledContent("Options") {
-								Button("Open") { _ = extensionManager.openOptionsPage(for: ext.id) }
-									.disabled(!ext.isEnabled || extensionManager.optionsPageURL(for: ext.id) == nil)
+								Button("Open") { Task { await extensionManager.openOptionsPage(for: ext.id) } }
+									.disabled(!ext.isEnabled)
 							}
 						}
 

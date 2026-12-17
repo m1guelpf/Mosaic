@@ -92,15 +92,18 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		case folder(collapsing: Bool)
 		case clearToday
 		case restoreTabs
+		case reorder
 
 		var isCollapsing: Bool {
 			switch self {
 				case let .pinnedSection(c), let .folder(c): c
 				case .clearToday: true
-				case .restoreTabs: false
+				case .restoreTabs, .reorder: false
 			}
 		}
 	}
+
+	private typealias RowEntry = (row: Int, kind: SidebarNode.Kind, rect: NSRect)
 
 	struct OutlineStructure: Equatable {
 		let spaceID: UUID
@@ -435,23 +438,24 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		guard let space = resolveSpace(space) else { return }
 		isDirty = false
 		renderedActiveTabID = effectiveActiveTabID
-		reloadFavorites(for: space)
+		reloadFavorites(for: space, animateReorder: pendingOutlineTransition == .reorder && !isTransitioning && canAnimateMotion)
 		reloadOutline(for: space)
 	}
 
-	func reloadFavorites(for space: Space? = nil, selectionOverride override: SelectionOverride? = nil) {
+	func reloadFavorites(for space: Space? = nil, selectionOverride override: SelectionOverride? = nil, animateReorder: Bool = false) {
 		guard let space = resolveSpace(space) else { return }
 		favoritesGrid.update(
 			tabs: store.favorites(for: space.profileID),
 			activeTabID: resolvedActiveTabID(for: override ?? selectionOverride),
 			isAudioPlaying: { [weak self] in self?.store.runtimeState(for: $0).isAudioPlaying ?? false },
 			palette: palette,
-			peekIndicators: peekIndicators
+			peekIndicators: peekIndicators,
+			animateReorder: animateReorder
 		)
 		contentTopConstraint?.update(offset: contentTopOffset)
 	}
 
-	func reloadOutline(for space: Space? = nil, animated: Bool = true, transition requestedTransition: OutlineTransition? = nil) {
+	func reloadOutline(for space: Space? = nil, animated: Bool = true) {
 		guard let space = resolveSpace(space) else { return }
 		renderedActiveTabID = effectiveActiveTabID
 		let activeAncestors: Set<UUID> = effectiveActiveTabID.flatMap { store.tabs[id: $0] }
@@ -461,26 +465,22 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		isReloadingOutline = true
 		defer { isReloadingOutline = false }
 
-		let pending = requestedTransition ?? pendingOutlineTransition
+		let pending = pendingOutlineTransition
 		pendingOutlineTransition = nil
 
 		if oldStructure != structure {
 			lastOutlineStructure = structure
-			outlineAnimation.finishPending()
 			let canAnimate = animated && !isTransitioning && canAnimateMotion
 			let transition = canAnimate ? Self.detectTransition(from: oldStructure, to: structure, pending: pending) : nil
+			let oldRows = transition != nil ? captureOutlineRows() : []
+			outlineAnimation.finishPending()
 
 			let oldVisibleRect = outlineView.visibleRect
-			var oldRows: [(row: Int, kind: SidebarNode.Kind, rect: NSRect)] = []
 			var oldIcons: [SidebarNode.Kind: (view: NSImageView, frame: NSRect)] = [:]
-			if let transition {
-				for row in 0..<outlineView.numberOfRows {
-					guard let node = outlineView.item(atRow: row) as? SidebarNode else { continue }
-					oldRows.append((row, node.kind, outlineView.rect(ofRow: row)))
-					if transition.isCollapsing,
-					   let icon = (outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? HoverTableCellView)?.collapseIconView
-					{
-						oldIcons[node.kind] = (icon, icon.convert(icon.bounds, to: outlineView))
+			if let transition, transition.isCollapsing {
+				for entry in oldRows {
+					if let icon = (outlineView.view(atColumn: 0, row: entry.row, makeIfNecessary: false) as? HoverTableCellView)?.collapseIconView {
+						oldIcons[entry.kind] = (icon, icon.convert(icon.bounds, to: outlineView))
 					}
 				}
 			}
@@ -529,6 +529,9 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 				return .clearToday
 			}
 		}
+		if pending == .reorder {
+			return .reorder
+		}
 		if pending == .restoreTabs {
 			let oldKinds = Set(old.rootKinds).union(old.childKinds.values.joined())
 			let newKinds = Set(new.rootKinds).union(new.childKinds.values.joined())
@@ -554,23 +557,32 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		min(0.18, max(base, Double(height) / 740))
 	}
 
+	private func captureOutlineRows() -> [RowEntry] {
+		(0..<outlineView.numberOfRows).compactMap { row in
+			guard let node = outlineView.item(atRow: row) as? SidebarNode else { return nil }
+			var rect = outlineView.rect(ofRow: row)
+			rect.origin.x = CGFloat(max(0, outlineView.level(forRow: row))) * outlineView.indentationPerLevel
+			if let live = outlineView.rowView(atRow: row, makeIfNecessary: false)?.layer?.liveTranslation {
+				rect.origin.x += live.x
+				rect.origin.y += live.y
+			}
+			return (row, node.kind, rect)
+		}
+	}
+
 	private func animateToggle(
 		_ transition: OutlineTransition,
-		oldRows: [(row: Int, kind: SidebarNode.Kind, rect: NSRect)],
+		oldRows: [RowEntry],
 		oldIcons: [SidebarNode.Kind: (view: NSImageView, frame: NSRect)],
 		oldVisibleRect: NSRect,
 		scrollDelta: CGFloat
 	) {
-		typealias RowEntry = (row: Int, kind: SidebarNode.Kind, rect: NSRect)
-
 		let oldRects = Dictionary(oldRows.map { ($0.kind, $0.rect) }, uniquingKeysWith: { first, _ in first })
-		let newRows: [RowEntry] = (0..<outlineView.numberOfRows).compactMap { row in
-			(outlineView.item(atRow: row) as? SidebarNode).map { (row, $0.kind, outlineView.rect(ofRow: row)) }
-		}
+		let newRows = captureOutlineRows()
 		let newRects = Dictionary(newRows.map { ($0.kind, $0.rect) }, uniquingKeysWith: { first, _ in first })
 		let removedRows = oldRows.filter { newRects[$0.kind] == nil }
 		let insertedRows = newRows.filter { oldRects[$0.kind] == nil }
-		guard !removedRows.isEmpty || !insertedRows.isEmpty else { return }
+		guard !removedRows.isEmpty || !insertedRows.isEmpty || transition == .reorder else { return }
 
 		func contiguousRuns(in entries: [RowEntry]) -> [ArraySlice<RowEntry>] {
 			var runs: [ArraySlice<RowEntry>] = []
@@ -594,6 +606,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			case let .pinnedSection(c): (0.125, c, true)
 			case let .folder(c): (0.24, c, false)
 			case .clearToday: (0.125, true, true)
+			case .reorder: (0.125, false, true)
 			case .restoreTabs:
 				(Self.drawerDuration(forHeight: insertedRows.filter { $0.kind != .divider && $0.rect.intersects(visibleRect) }.reduce(0) { $0 + $1.rect.height }), false, false)
 		}
@@ -607,14 +620,15 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		}
 
 		outlineAnimation.run({
-			// 1. Surviving rows glide from old screen Y → new screen Y.
+			// 1. Surviving rows glide from old screen position → new screen position.
 			for entry in newRows {
 				guard let oldRect = oldRects[entry.kind] else { continue }
+				let deltaX = transition == .reorder ? (oldRect.minX - entry.rect.minX) : 0
 				let deltaY = (oldRect.minY - entry.rect.minY) + scrollDelta
-				guard abs(deltaY) > 0.5,
+				guard abs(deltaX) > 0.5 || abs(deltaY) > 0.5,
 				      entry.rect.intersects(visibleRect) || oldRect.intersects(oldVisibleRect),
 				      let layer = rowLayer(at: entry.row) else { continue }
-				layer.animate("transform.translation.y", from: deltaY, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
+				layer.animateSlide(from: CGPoint(x: deltaX, y: deltaY), duration: duration, timing: timing, key: "outlineSlide")
 				animatedLayers.append(layer)
 			}
 

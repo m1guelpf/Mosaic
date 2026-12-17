@@ -1,7 +1,9 @@
 import AppKit
 import Sharing
 import SnapKit
+import SwiftUI
 import QuartzCore
+import Dependencies
 
 @MainActor
 final class SidebarResizeHandleView: NSView {
@@ -46,13 +48,99 @@ final class SidebarResizeHandleView: NSView {
 	}
 }
 
+struct SidebarHoverTracker: Equatable, Sendable {
+	static let floatingMargin: CGFloat = 5
+	private(set) var armedAt: AnyClock<Duration>.Instant?
+
+	static func isInActivationRegion(_ point: NSPoint, windowSize: NSSize, isArmed: Bool) -> Bool {
+		let minX: CGFloat = isArmed ? -20 : 0
+		let inLeftEdge = (minX...(isArmed ? 15 : 6)).contains(point.x) && (0...windowSize.height).contains(point.y)
+		let inTopLeft = (minX...40).contains(point.x) && (max(0, windowSize.height - 20)...(windowSize.height + 15)).contains(point.y)
+		return inLeftEdge || inTopLeft
+	}
+
+	static func isInKeepOpenRegion(_ point: NSPoint, windowSize: NSSize, sidebarWidth: CGFloat) -> Bool {
+		(-20...(sidebarWidth + floatingMargin + 75)).contains(point.x) && (-10...(windowSize.height + 15)).contains(point.y)
+	}
+
+	mutating func reset() { armedAt = nil }
+
+	mutating func openDeadline(
+		for point: NSPoint, windowSize: NSSize, isFullScreen: Bool, now: AnyClock<Duration>.Instant
+	) -> AnyClock<Duration>.Instant? {
+		guard windowSize.width > 0, windowSize.height > 0,
+		      Self.isInActivationRegion(point, windowSize: windowSize, isArmed: armedAt != nil) else
+		{
+			armedAt = nil
+			return nil
+		}
+		let entry = armedAt ?? now
+		armedAt = entry
+		let stationary = now.advanced(by: .milliseconds(80))
+		return isFullScreen ? stationary : min(stationary, entry.advanced(by: .milliseconds(150)))
+	}
+}
+
+@MainActor
+final class FloatingSidebarCardView: NSView {
+	private static let cornerRadius: CGFloat = 12
+	private let clipView = NSView()
+	private let backgroundView = SpaceTintBackgroundView()
+	private var palette: SpacePalette?
+
+	var isFloating = false {
+		didSet {
+			guard isFloating != oldValue else { return }
+			layer?.cornerRadius = isFloating ? Self.cornerRadius : 0
+			layer?.borderWidth = isFloating ? 1 : 0
+			clipView.layer?.masksToBounds = isFloating
+			backgroundView.isHidden = !isFloating
+			if isFloating {
+				applyDropShadow(alpha: 0.20, radius: 10, offset: .zero)
+				if let palette { applyPalette(palette) }
+				needsLayout = true
+			} else {
+				clearDropShadow()
+			}
+		}
+	}
+
+	override init(frame: NSRect) {
+		super.init(frame: frame)
+		styleRounded(radius: 0)
+		clipView.styleRounded(radius: Self.cornerRadius)
+		backgroundView.isHidden = true
+		addSubview(clipView); clipView.pinEdges(to: self)
+		clipView.addSubview(backgroundView); backgroundView.pinEdges(to: clipView)
+	}
+
+	@available(*, unavailable) required init?(coder _: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+	func installContent(_ view: NSView) {
+		clipView.addSubview(view); view.pinEdges(to: clipView)
+	}
+
+	override func layout() {
+		super.layout()
+		if isFloating { updateRoundedShadowPath(radius: Self.cornerRadius) }
+	}
+
+	func applyPalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
+		self.palette = palette
+		guard isFloating else { return }
+		backgroundView.applyTheme(palette, animatedDuration: animatedDuration)
+		CATransaction.withoutAnimation { layer?.borderColor = palette.overlay(dark: 0.24, light: 0.14).cgColor }
+	}
+}
+
 @MainActor
 final class SidebarContainerController: NSObject {
 	static let minSidebarWidth: CGFloat = 164
 	static let maxSidebarWidth: CGFloat = 500
 	static let defaultSidebarWidth: CGFloat = 228
 	static let viewportBezel: CGFloat = 10
-	static let slideDuration: CFTimeInterval = 0.20
+	private static let slideDuration: CFTimeInterval = 0.08
+	private static let floatingSpring = Spring(response: 0.18, dampingRatio: 0.8)
 
 	private struct SlideAnimation {
 		let displayLink: CADisplayLink
@@ -63,9 +151,9 @@ final class SidebarContainerController: NSObject {
 		let width: CGFloat
 	}
 
-	let sidebarBackground = SpaceTintBackgroundView()
-	private let sidebarContainer = HoverTrackView()
-	private let hoverEdgeStrip = HoverTrackView()
+	private let clock: AnyClock<Duration>
+
+	let sidebarContainer = FloatingSidebarCardView()
 	let resizeHandle = SidebarResizeHandleView()
 
 	private let isPrivate: Bool
@@ -75,11 +163,20 @@ final class SidebarContainerController: NSObject {
 	private weak var liveResizingWebView: MosaicWebView?
 
 	private var contentLeadingConstraint: Constraint?
+	private var sidebarLeadingConstraint: Constraint?
+	private var sidebarTopConstraint: Constraint?
+	private var sidebarBottomConstraint: Constraint?
 	private var sidebarWidthConstraint: Constraint?
 	private var slideAnimation: SlideAnimation?
-	private var isFloatingChrome = false
+	private let floatingAnimation = LayerAnimationSession()
+	private var hoverMonitor: Any?
+	private var hoverTracker = SidebarHoverTracker()
+	private var hoverOpenTask: Task<Void, Never>?
+	private var hoverOpenDeadline: AnyClock<Duration>.Instant?
 	private(set) var openProgress: CGFloat = 1
 	private(set) var isHoverSidebarVisible = false
+
+	var isMonitoringHover: Bool { hoverMonitor != nil }
 
 	var isAnimatingSidebar: Bool {
 		slideAnimation != nil
@@ -89,7 +186,6 @@ final class SidebarContainerController: NSObject {
 	var activeWebViewProvider: () -> MosaicWebView? = { nil }
 	var onWillHideHoverSidebar: () -> Void = {}
 	var onSyncViewportBackground: () -> Void = {}
-	var onWillShowSidebarBackground: () -> Void = {}
 
 	@Shared(.sidebarCollapsed) private var persistedSidebarCollapsed
 	@Shared(.sidebarWidth) private var persistedSidebarWidth
@@ -131,13 +227,19 @@ final class SidebarContainerController: NSObject {
 	}
 
 	init(isPrivate: Bool) {
+		@Dependency(\.continuousClock) var continuousClock
+		clock = AnyClock(continuousClock)
 		self.isPrivate = isPrivate
 		super.init()
 	}
 
+	isolated deinit {
+		syncHoverMonitoring(active: false)
+	}
+
 	static func easedProgress(_ unitProgress: Double) -> CGFloat {
 		let t = min(1, max(0, unitProgress))
-		return CGFloat(1 - pow(1 - t, 3))
+		return CGFloat(1 - (1 - t) * (1 - t))
 	}
 
 	static func layoutOffsets(progress: CGFloat, width: CGFloat) -> (sidebarTx: CGFloat, contentLeading: CGFloat) {
@@ -153,42 +255,23 @@ final class SidebarContainerController: NSObject {
 		self.backgroundView = backgroundView
 		self.contentHost = contentHost
 
-		hoverEdgeStrip.isHidden = true
-		hoverEdgeStrip.onHoverChanged = { [weak self] inside in
-			if inside {
-				self?.showHoverSidebar()
-			}
-		}
-		sidebarContainer.wantsLayer = true
-		sidebarContainer.onHoverChanged = { [weak self] inside in
-			guard let self, !inside, self.isHoverSidebarVisible, !self.preventsHoverCollapse() else { return }
-			self.hideHoverSidebar()
-		}
-		sidebarBackground.styleRounded(radius: 12, borderWidth: 0.5, clips: true)
-		sidebarBackground.layer?.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
-		sidebarBackground.isHidden = true
-		sidebarContainer.addSubviews(sidebarBackground, sidebarView)
-		sidebarBackground.pinEdges(to: sidebarContainer)
-		sidebarView.pinEdges(to: sidebarContainer)
+		sidebarContainer.installContent(sidebarView)
 		resizeHandle.onResize = { [weak self] in self?.handleSidebarResize($0) }
 		resizeHandle.onDoubleClick = { [weak self] in self?.handleSidebarResize(Self.defaultSidebarWidth) }
 		resizeHandle.onResizeStateChanged = { [weak self] resizing in
 			guard let self else { return }
-			if resizing {
-				self.beginLiveResize(self.activeWebViewProvider())
-			} else {
-				self.endLiveResize()
-			}
+			resizing ? self.beginLiveResize(self.activeWebViewProvider()) : self.endLiveResize()
 		}
 
-		backgroundView.addSubviews(sidebarContainer, contentHost, hoverEdgeStrip, resizeHandle)
+		backgroundView.addSubviews(sidebarContainer, contentHost, resizeHandle)
 		contentHost.snp.makeConstraints {
 			contentLeadingConstraint = $0.leading.equalToSuperview().offset(Self.defaultSidebarWidth).constraint
 			$0.trailing.top.bottom.equalToSuperview()
 		}
-		hoverEdgeStrip.snp.makeConstraints { $0.leading.top.bottom.equalToSuperview(); $0.width.equalTo(Self.viewportBezel) }
 		sidebarContainer.snp.makeConstraints {
-			$0.leading.top.bottom.equalToSuperview()
+			sidebarLeadingConstraint = $0.leading.equalToSuperview().constraint
+			sidebarTopConstraint = $0.top.equalToSuperview().constraint
+			sidebarBottomConstraint = $0.bottom.equalToSuperview().constraint
 			sidebarWidthConstraint = $0.width.equalTo(Self.defaultSidebarWidth).constraint
 		}
 		resizeHandle.snp.makeConstraints {
@@ -215,53 +298,160 @@ final class SidebarContainerController: NSObject {
 		endLiveResize()
 	}
 
-	func showHoverSidebar() {
-		guard isSidebarCollapsed, !isHoverSidebarVisible, !isAnimatingSidebar else { return }
-		isHoverSidebarVisible = true
-		sidebarWidthConstraint?.update(offset: sidebarWidth)
-		sidebarContainer.layer?.transform = CATransform3DIdentity
-		setFloatingChrome(true)
-		sidebarContainer.alphaValue = 0
-		sidebarContainer.isHidden = false
-		backgroundView?.layoutSubtreeIfNeeded()
-		sidebarContainer.updateRoundedShadowPath(radius: 12)
-		updateTrafficLightsVisibility(animated: true)
-		NSAnimationContext.runAnimationGroup { ctx in ctx.duration = 0.15; sidebarContainer.animator().alphaValue = 1 }
+	func windowWillClose() {
+		syncHoverMonitoring(active: false)
+		let wasHoverVisible = isHoverSidebarVisible
+		resetFloatingContainer(hidden: isSidebarCollapsed)
+		if wasHoverVisible { updateTrafficLightsVisibility(animated: false) }
+		cancelAnimationIfNeeded()
 	}
 
-	func hideHoverSidebar() {
-		guard isHoverSidebarVisible else { return }
+	func windowDidBecomeKey() { syncHoverMonitoring() }
+
+	func windowDidResignKey() {
+		syncHoverMonitoring(active: false)
+		if isHoverSidebarVisible, !preventsHoverCollapse() { hideHoverSidebar() }
+	}
+
+	func applyPalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
+		sidebarContainer.applyPalette(palette, animatedDuration: animatedDuration)
+	}
+
+	func showHoverSidebar(animated: Bool = true) { setHoverSidebarVisible(true, animated: animated) }
+	func hideHoverSidebar(animated: Bool = true) { setHoverSidebarVisible(false, animated: animated) }
+
+	private func setHoverSidebarVisible(_ visible: Bool, animated: Bool) {
+		cancelHoverOpen()
+		guard visible != isHoverSidebarVisible, !visible || (isSidebarCollapsed && !isAnimatingSidebar) else { return }
+		isHoverSidebarVisible = visible
+		floatingAnimation.invalidate()
+
+		let wasHidden = sidebarContainer.isHidden
+		let shouldAnimate = animated && sidebarContainer.canAnimateMotion
+		if visible {
+			CATransaction.withoutAnimation {
+				sidebarWidthConstraint?.update(offset: sidebarWidth)
+				setFloatingChrome(true)
+				sidebarContainer.isHidden = false
+				backgroundView?.layoutSubtreeIfNeeded()
+			}
+		} else {
+			onWillHideHoverSidebar()
+		}
+		updateTrafficLightsVisibility(animated: shouldAnimate)
+		guard shouldAnimate, let layer = sidebarContainer.layer else {
+			if visible {
+				sidebarContainer.layer?.setImmediate("transform", to: CATransform3DIdentity, key: "floatingSlide")
+			} else {
+				resetFloatingContainer(hidden: true)
+			}
+			return
+		}
+		let hiddenTx = -(sidebarWidth + SidebarHoverTracker.floatingMargin + 10)
+		let run = {
+			_ = layer.animateSpring(
+				"transform.translation.x",
+				from: (visible && wasHidden) ? hiddenTx : nil,
+				to: visible ? CGFloat(0) : hiddenTx,
+				spring: Self.floatingSpring, key: "floatingSlide"
+			)
+		}
+		if visible { CATransaction.animate(run) }
+		else { floatingAnimation.run(run) { [weak self] in self?.resetFloatingContainer(hidden: true) } }
+	}
+
+	private func resetFloatingContainer(hidden: Bool) {
 		isHoverSidebarVisible = false
-		onWillHideHoverSidebar()
-		sidebarContainer.isHidden = true
-		setFloatingChrome(false)
-		updateTrafficLightsVisibility(animated: false)
+		floatingAnimation.invalidate()
+		CATransaction.withoutAnimation {
+			sidebarContainer.layer?.setImmediate("transform", to: CATransform3DIdentity, key: "floatingSlide")
+			sidebarContainer.isHidden = hidden
+			setFloatingChrome(false)
+		}
 	}
 
 	func transientUIDidDismiss() {
-		if isHoverSidebarVisible, !preventsHoverCollapse(), !sidebarContainer.isMouseInside {
-			hideHoverSidebar()
+		guard isHoverSidebarVisible, !preventsHoverCollapse() else { return }
+		if let window, let size = backgroundView?.bounds.size,
+		   SidebarHoverTracker.isInKeepOpenRegion(window.convertPoint(fromScreen: NSEvent.mouseLocation), windowSize: size, sidebarWidth: sidebarWidth)
+		{
+			return
+		}
+		hideHoverSidebar()
+	}
+
+	func handlePointerMove(_ point: NSPoint, windowSize: NSSize, isWindowActive: Bool, isFullScreen: Bool) {
+		guard isSidebarCollapsed, !isAnimatingSidebar, windowSize.width > 0, windowSize.height > 0 else { return }
+		if isHoverSidebarVisible {
+			if !SidebarHoverTracker.isInKeepOpenRegion(point, windowSize: windowSize, sidebarWidth: sidebarWidth),
+			   !preventsHoverCollapse() { hideHoverSidebar() }
+			return
+		}
+		guard isWindowActive,
+		      let deadline = hoverTracker.openDeadline(for: point, windowSize: windowSize, isFullScreen: isFullScreen, now: clock.now) else
+		{
+			cancelHoverOpen()
+			return
+		}
+		guard deadline > clock.now else { showHoverSidebar(); return }
+		hoverOpenDeadline = deadline
+		guard hoverOpenTask == nil else { return }
+		hoverOpenTask = Task { @MainActor [weak self] in
+			while let self, let target = self.hoverOpenDeadline {
+				if target <= self.clock.now { self.showHoverSidebar(); return }
+				try? await self.clock.sleep(until: target)
+				guard !Task.isCancelled else { return }
+			}
+		}
+	}
+
+	private func cancelHoverOpen() {
+		hoverOpenTask?.cancel(); hoverOpenTask = nil; hoverOpenDeadline = nil; hoverTracker.reset()
+	}
+
+	private func syncHoverMonitoring(active: Bool? = nil) {
+		guard isSidebarCollapsed, let window, active ?? window.isKeyWindow else {
+			cancelHoverOpen()
+			if let monitor = hoverMonitor { NSEvent.removeMonitor(monitor); hoverMonitor = nil }
+			return
+		}
+		window.acceptsMouseMovedEvents = true
+		guard hoverMonitor == nil else { return }
+		hoverMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown]) { [weak self] event in
+			guard let self, let window = self.window else { return event }
+			let point = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+			if event.type == .leftMouseDown {
+				self.cancelHoverOpen()
+				if event.window === window, self.isHoverSidebarVisible,
+				   !self.sidebarContainer.bounds.contains(self.sidebarContainer.convert(point, from: nil)),
+				   !self.preventsHoverCollapse()
+				{
+					self.hideHoverSidebar()
+				}
+			} else {
+				self.handlePointerMove(
+					point,
+					windowSize: self.backgroundView?.bounds.size ?? .zero,
+					isWindowActive: window.isKeyWindow,
+					isFullScreen: window.styleMask.contains(.fullScreen)
+				)
+			}
+			return event
 		}
 	}
 
 	// MARK: - Live-Resize Slide Transition & Layout
 
 	private func setFloatingChrome(_ floating: Bool) {
-		guard isFloatingChrome != floating else { return }
-		isFloatingChrome = floating
-		if floating {
-			backgroundView?.addSubview(sidebarContainer, positioned: .above, relativeTo: hoverEdgeStrip)
-			sidebarContainer.applyDropShadow(alpha: 0.42, radius: 18, offset: NSSize(width: 4, height: 0))
-		} else {
-			if let contentHost {
-				backgroundView?.addSubview(sidebarContainer, positioned: .below, relativeTo: contentHost)
-			}
-			sidebarContainer.clearDropShadow()
+		guard sidebarContainer.isFloating != floating else { return }
+		let inset: CGFloat = floating ? SidebarHoverTracker.floatingMargin : 0
+		sidebarLeadingConstraint?.update(offset: inset)
+		sidebarTopConstraint?.update(offset: inset)
+		sidebarBottomConstraint?.update(offset: -inset)
+		if let contentHost {
+			backgroundView?.addSubview(sidebarContainer, positioned: floating ? .above : .below, relativeTo: contentHost)
 		}
-		sidebarBackground.isHidden = !floating
-		if floating {
-			onWillShowSidebarBackground()
-		}
+		sidebarContainer.isFloating = floating
 	}
 
 	private func beginLiveResize(_ webView: MosaicWebView?) {
@@ -292,9 +482,11 @@ final class SidebarContainerController: NSObject {
 		contentLeadingConstraint?.update(offset: offsets.contentLeading)
 		backgroundView?.layoutSubtreeIfNeeded()
 		sidebarContainer.layer?.transform = CATransform3DMakeTranslation(offsets.sidebarTx, 0, 0)
-		for button in trafficLightButtons {
-			button.isHidden = false
-			button.alphaValue = clamped
+		if window?.hostsTrafficLights == true {
+			for button in trafficLightButtons {
+				button.isHidden = false
+				button.alphaValue = clamped
+			}
 		}
 	}
 
@@ -303,15 +495,12 @@ final class SidebarContainerController: NSObject {
 		CATransaction.withoutAnimation {
 			sidebarWidthConstraint?.update(offset: width)
 			contentLeadingConstraint?.update(offset: collapsed ? Self.viewportBezel : width)
-			sidebarContainer.layer?.transform = CATransform3DIdentity
-			sidebarContainer.alphaValue = 1
-			sidebarContainer.isHidden = collapsed
-			setFloatingChrome(false)
-			hoverEdgeStrip.isHidden = !collapsed
+			resetFloatingContainer(hidden: collapsed)
 			resizeHandle.isHidden = collapsed
 			backgroundView?.layoutSubtreeIfNeeded()
 			onSyncViewportBackground()
 		}
+		syncHoverMonitoring()
 		updateTrafficLightsVisibility(animated: false)
 	}
 
@@ -325,6 +514,7 @@ final class SidebarContainerController: NSObject {
 	}
 
 	private func applyCollapsed(_ collapsed: Bool, animated: Bool) {
+		cancelHoverOpen()
 		if isHoverSidebarVisible {
 			isHoverSidebarVisible = false
 			onWillHideHoverSidebar()
@@ -334,8 +524,7 @@ final class SidebarContainerController: NSObject {
 		let toProgress: CGFloat = collapsed ? 0 : 1
 		let delta = abs(toProgress - fromProgress)
 
-		guard animated, delta > 0.001, window?.isVisible == true,
-		      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+		guard animated, delta > 0.001, sidebarContainer.canAnimateMotion,
 		      let backgroundView, targetWidth > Self.viewportBezel,
 		      backgroundView.bounds.width > targetWidth + 80 else
 		{
@@ -348,10 +537,8 @@ final class SidebarContainerController: NSObject {
 		stopSlideDisplayLink()
 		beginLiveResize(activeWebViewProvider())
 		CATransaction.withoutAnimation {
+			resetFloatingContainer(hidden: sidebarContainer.isHidden)
 			sidebarWidthConstraint?.update(offset: targetWidth)
-			sidebarContainer.alphaValue = 1
-			setFloatingChrome(false)
-			hoverEdgeStrip.isHidden = true
 			resizeHandle.isHidden = true
 			// Position and transform before unhiding so Show never flashes at tx = 0 and Hide never blanks out.
 			applySlideProgress(fromProgress, width: targetWidth)
@@ -365,7 +552,7 @@ final class SidebarContainerController: NSObject {
 			fromProgress: fromProgress,
 			toProgress: toProgress,
 			startTime: CACurrentMediaTime(),
-			duration: max(0.06, Self.slideDuration * Double(delta)),
+			duration: max(0.04, Self.slideDuration * Double(delta)),
 			width: targetWidth
 		)
 		link.add(to: .main, forMode: .common)
@@ -389,10 +576,10 @@ final class SidebarContainerController: NSObject {
 		endLiveResize()
 	}
 
-	private func updateTrafficLightsVisibility(animated: Bool) {
-		let visible = isSidebarVisible
+	func updateTrafficLightsVisibility(animated: Bool) {
 		let buttons = trafficLightButtons
-		if animated {
+		let visible = window?.hostsTrafficLights != true || isSidebarVisible
+		if animated, window?.hostsTrafficLights == true {
 			buttons.forEach {
 				if visible, $0.isHidden {
 					$0.alphaValue = 0
@@ -404,12 +591,18 @@ final class SidebarContainerController: NSObject {
 				buttons.forEach { $0.animator().alphaValue = visible ? 1 : 0 }
 			} completionHandler: { [weak self] in
 				MainActor.assumeIsolated {
-					guard let self, !self.isSidebarVisible else { return }
+					guard let self, self.window?.hostsTrafficLights == true, !self.isSidebarVisible else { return }
 					self.trafficLightButtons.forEach { $0.isHidden = true; $0.alphaValue = 1 }
 				}
 			}
 		} else {
-			buttons.forEach { $0.isHidden = !visible; $0.alphaValue = 1 }
+			NSAnimationContext.runAnimationGroup { ctx in
+				ctx.duration = 0
+				buttons.forEach {
+					$0.animator().alphaValue = 1
+					$0.isHidden = !visible
+				}
+			}
 		}
 	}
 }

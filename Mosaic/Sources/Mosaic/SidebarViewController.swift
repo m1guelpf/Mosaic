@@ -298,7 +298,7 @@ final class SidebarViewController: NSViewController {
 	}
 
 	private func updateToolbarLayout() {
-		toolbarAligner.align(in: view, barHeight: 32, minTop: 5, leadingGap: 10)
+		toolbarAligner.align(in: view, barHeight: 32, minTop: 5, leadingGap: 10, fullScreenLeading: 6)
 		guard view.bounds.width > 0 else { return }
 		// Collapse sidebarToggle + reload into the overflow menu once the 32pt nav group (3×32 + 2×2 + 6 inset) would touch sidebarToggleButton (32 + 2 gap).
 		let compact = view.bounds.width < toolbarAligner.lastLeading + 140
@@ -383,17 +383,29 @@ final class SidebarViewController: NSViewController {
 		)
 	}
 
+	func performBrowserUndo(isRedo: Bool) {
+		let previousPage = activePage
+		guard let action = isRedo ? store.redoLastAction() : store.undoLastAction() else { return }
+		applyUndoTransition(for: action, on: previousPage)
+	}
+
 	func undoLastClose() {
 		let previousPage = activePage
-		previousPage?.pendingOutlineTransition = .restoreTabs
-		guard !store.undoLastClose().isEmpty else {
-			previousPage?.pendingOutlineTransition = nil
-			return
+		let restored = store.undoLastClose()
+		if !restored.isEmpty {
+			applyUndoTransition(for: .restoreTabs(restored), on: previousPage)
 		}
-		if previousPage?.spaceID != store.activeSpaceID {
-			previousPage?.pendingOutlineTransition = nil
+	}
+
+	private func applyUndoTransition(for action: BrowserUndoAction, on previousPage: SpacePageView?) {
+		if previousPage?.spaceID == store.activeSpaceID {
+			previousPage?.pendingOutlineTransition = switch action {
+				case .restoreTabs: .restoreTabs
+				case .closeTabs: .clearToday
+				case .moveFolder, .moveTab: .reorder
+			}
 		}
-		if let token = clearTodayToastToken {
+		if case .restoreTabs = action, let token = clearTodayToastToken {
 			clearTodayToastToken = nil
 			host?.dismissToast(animated: true, token: token)
 		}
@@ -1363,9 +1375,15 @@ final class SidebarViewController: NSViewController {
 		menu.autoenablesItems = false
 		let tabID = tab.id
 		menu.addAction("Copy Link") { [weak self] in
-			NSPasteboard.copyString(tab.url)
-			if let url = URL(string: tab.url) {
-				self?.host?.showToast(tabID == self?.store.activeTabID ? "Copied Current URL" : "Copied Link", shareURL: url)
+			guard let url = URL(string: tab.url) else {
+				NSPasteboard.copyString(tab.url)
+				return
+			}
+			let toast = tabID == self?.store.activeTabID ? "Copied Current URL" : "Copied Link"
+			if let host = self?.host {
+				host.copyURL(url, toast: toast)
+			} else {
+				NSPasteboard.copyURL(url)
 			}
 		}
 		menu.addShareMenuItem(for: URL(string: tab.url).map { [$0] } ?? [tab.url])

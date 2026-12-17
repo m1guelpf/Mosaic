@@ -178,7 +178,13 @@ extension MosaicWebViewDelegate {
 			if let imageURL {
 				sections.append(makeImageItems(for: imageURL, from: &proposed))
 			}
-			let shareItem = proposed.take("ShareMenu")
+			let shareItem: NSMenuItem?
+			if imageURL == nil, let linkURL, linkURL.isHTTPOrHTTPS {
+				proposed.drop("ShareMenu")
+				shareItem = .makeShareItem(for: [linkURL])
+			} else {
+				shareItem = proposed.take("ShareMenu")
+			}
 			sections += [proposed.remaining, [shareItem], extensionItems, [inspectItem]]
 			menu.setSections(sections)
 			return
@@ -290,7 +296,7 @@ extension MosaicWebViewDelegate {
 		return openItems + [
 			.separator(),
 			saveAction("Save Link As…", url: url, native: download),
-			copyAddressAction("Copy Link Address", url: url, toast: "Copied Link"),
+			copyAddressAction("Copy Link Address", url: url, sanitize: true, toast: "Copied Link"),
 		]
 	}
 
@@ -391,12 +397,13 @@ extension MosaicWebViewDelegate {
 		}
 	}
 
-	private func copyAddressAction(_ title: String, url: URL?, enabled: Bool = true, toast: String) -> NSMenuItem {
+	private func copyAddressAction(_ title: String, url: URL?, enabled: Bool = true, sanitize: Bool = false, toast: String) -> NSMenuItem {
 		.makeAction(title, symbol: "link", enabled: enabled) { [weak self] in
 			guard let url else { return }
-			NSPasteboard.copyString(url.absoluteString)
-			if url.isHTTPOrHTTPS, let controller = self?.hostWindow()?.windowController as? BrowserWindowController {
-				controller.showToast(toast, shareURL: url)
+			if let controller = self?.hostWindow()?.windowController as? BrowserWindowController {
+				controller.copyURL(url, toast: toast, sanitize: sanitize)
+			} else {
+				NSPasteboard.copyURL(url, sanitize: sanitize)
 			}
 		}
 	}
