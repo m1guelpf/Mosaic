@@ -137,6 +137,7 @@ extension LiveSuite {
 				webView.loadNavigableURL(okURL)
 				await webView.waitUntilLoaded(timeout: .seconds(5))
 				#expect(!webView.canGoBack && webView.displayedURL == okURL && delegate.shouldRecordHistoryForCurrentCommit)
+				#expect(observedURLs.last == okURL)
 
 				webView.loadNavigableURL(refusedURL)
 				#expect(await eventually { webView.pageError?.mcpCode == "ERR_CONNECTION_REFUSED" })

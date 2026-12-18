@@ -257,7 +257,7 @@ final class MosaicWebView: WKWebView {
 	}
 
 	@objc nonisolated class func keyPathsForValuesAffectingDisplayedURL() -> Set<String> {
-		["url"]
+		["URL"]
 	}
 
 	var pageError: PageError? {

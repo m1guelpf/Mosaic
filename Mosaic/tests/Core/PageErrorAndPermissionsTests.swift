@@ -82,6 +82,19 @@ extension CoreSuite {
 			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileA, host: "bad.local") { evaluateLeaf(leaf1) })
 			#expect(hashEvaluations == 2)
 		}
+
+		@Test @MainActor func `displayedURL KVO depends on WKWebView URL key`() {
+			let keys = MosaicWebView.keyPathsForValuesAffectingValue(forKey: "displayedURL")
+			#expect(keys.contains(#keyPath(WKWebView.url)))
+			let webView = MosaicWebView(configuration: WKWebViewConfiguration())
+			defer { webView.closeImmediately() }
+			var notifications = 0
+			let obs = webView.observeOnMain(\.displayedURL) { _, _, _ in notifications += 1 }
+			defer { withExtendedLifetime(obs) {} }
+			webView.willChangeValue(forKey: #keyPath(WKWebView.url))
+			webView.didChangeValue(forKey: #keyPath(WKWebView.url))
+			#expect(notifications == 1)
+		}
 	}
 }
 

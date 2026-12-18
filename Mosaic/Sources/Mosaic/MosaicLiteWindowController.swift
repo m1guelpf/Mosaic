@@ -43,7 +43,7 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 
 	private let backButton = HoverIconButton(cornerRadius: 8)
 	private let addressPill = ClickableView()
-	private let addressBarLabel = AddressBarLabelView(style: .mosaicLite)
+	let addressBarLabel = AddressBarLabelView(style: .mosaicLite)
 	private let pinnedExtensionsBar = PinnedExtensionsBarView()
 	private let extensionsButton = HoverIconButton(cornerRadius: 5)
 	private let copyButton = HoverIconButton(cornerRadius: 5)
