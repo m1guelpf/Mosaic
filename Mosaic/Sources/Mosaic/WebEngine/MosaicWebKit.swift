@@ -232,7 +232,9 @@ final class MosaicEngineRuntime {
 final class MosaicWebView: WKWebView {
 	private var hasEnteredWindow = false
 	private var fullscreenObservation: NSKeyValueObservation?
+	private var backForwardObservations: [NSKeyValueObservation] = []
 	private var networkInspectorTask: Task<Void, Never>?
+	weak var navigationSwipe: NavigationSwipeOverlayView?
 	var appliedContentRuleState: (enabled: Bool, generation: Int)?
 	var syncedNotificationPermissions: [String: SitePermissionState] = [:]
 	var extensionBaseURL: URL?
@@ -289,15 +291,37 @@ final class MosaicWebView: WKWebView {
 	override init(frame: CGRect = .zero, configuration: WKWebViewConfiguration) {
 		super.init(frame: frame, configuration: configuration)
 		translation.webView = self
-		allowsBackForwardNavigationGestures = true
 		allowsMagnification = true
 		isInspectable = true
 		setMayStartMediaWhenInWindow(false)
+		syncHorizontalRubberBanding()
 		// Keep fullscreen WebContent processes from throttling/suspending when their fullscreen Space is occluded,
 		// so clicking "Click to exit Full Screen" in the main window exits immediately instead of stalling.
 		fullscreenObservation = observeOnMain(\.fullscreenState) { view, _, _ in
 			view.setWindowOcclusionDetectionEnabled(!view.isInFullscreenSession)
 		}
+		backForwardObservations = [
+			observeOnMain(\.canGoBack) { view, _, _ in view.syncHorizontalRubberBanding() },
+			observeOnMain(\.canGoForward) { view, _, _ in view.syncHorizontalRubberBanding() },
+		]
+	}
+
+	private func syncHorizontalRubberBanding() {
+		setHorizontalRubberBanding(left: !canGoBack, right: !canGoForward)
+	}
+
+	override func scrollWheel(with event: NSEvent) {
+		guard let forwarded = navigationSwipe.map({ $0.filterScrollWheel(event) }) ?? event else { return }
+		super.scrollWheel(with: forwarded)
+	}
+
+	override func swipe(with event: NSEvent) {
+		if navigationSwipe?.handleDiscreteSwipe(event) == true { return }
+		super.swipe(with: event)
+	}
+
+	func didNotHandleWheelEvent(_ event: NSEvent) {
+		navigationSwipe?.handleUnhandledWheelEvent(event)
 	}
 
 	override func viewDidMoveToWindow() {
@@ -354,6 +378,38 @@ final class MosaicWebView: WKWebView {
 		performReload(fromOrigin: true)
 	}
 
+	struct BackForwardEntry: Equatable {
+		enum Target: Equatable {
+			case provisionalBack
+			case item(WKBackForwardListItem)
+		}
+
+		let title: String
+		let url: URL
+		let target: Target
+	}
+
+	func backForwardEntries(back: Bool, limit: Int) -> [BackForwardEntry] {
+		var entries: [BackForwardEntry] = []
+		if back, pageError?.isProvisional == true, let url {
+			entries.append(BackForwardEntry(title: URLResolver.resolvedTitle(title, for: url), url: url, target: .provisionalBack))
+		}
+		let remaining = max(0, limit - entries.count)
+		let list = back ? Array(backForwardList.backList.reversed().prefix(remaining)) : Array(backForwardList.forwardList.prefix(remaining))
+		for item in list {
+			entries.append(BackForwardEntry(title: URLResolver.resolvedTitle(item.title, for: item.url), url: item.url, target: .item(item)))
+		}
+		return entries
+	}
+
+	@discardableResult
+	func navigate(to entry: BackForwardEntry) -> WKNavigation? {
+		switch entry.target {
+			case .provisionalBack: goBack()
+			case let .item(item): go(to: item)
+		}
+	}
+
 	@discardableResult
 	override func goBack() -> WKNavigation? {
 		if pageError?.isProvisional == true, url != nil {
@@ -361,6 +417,14 @@ final class MosaicWebView: WKWebView {
 			return nil
 		}
 		return super.goBack()
+	}
+
+	@discardableResult
+	override func go(to item: WKBackForwardListItem) -> WKNavigation? {
+		if pageError?.isProvisional == true {
+			pageError = nil
+		}
+		return super.go(to: item)
 	}
 
 	override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {

@@ -170,6 +170,11 @@ WK_SWIFT_UI_ACTOR
 @property (nonatomic, readonly) BOOL mosaic_isPageSuspended NS_SWIFT_NAME(isSuspendedPage);
 @property (nonatomic, readonly) BOOL mosaic_canTogglePictureInPicture NS_SWIFT_NAME(canTogglePictureInPicture);
 @property (nonatomic, readonly) BOOL mosaic_isPictureInPictureActive NS_SWIFT_NAME(isPictureInPictureActive);
+@property (nonatomic, readonly) BOOL mosaic_isPinnedToLeftSide NS_SWIFT_NAME(isPinnedToLeftSide);
+@property (nonatomic, readonly) BOOL mosaic_isPinnedToRightSide NS_SWIFT_NAME(isPinnedToRightSide);
+
+- (void)mosaic_setHorizontalRubberBandingAtLeft:(BOOL)left right:(BOOL)right
+    NS_SWIFT_NAME(setHorizontalRubberBanding(left:right:));
 
 - (void)mosaic_suspendPage:(void (^)(BOOL succeeded))completionHandler NS_SWIFT_NAME(suspendPage(completionHandler:));
 - (void)mosaic_resumePage:(void (^)(BOOL succeeded))completionHandler NS_SWIFT_NAME(resumePage(completionHandler:));

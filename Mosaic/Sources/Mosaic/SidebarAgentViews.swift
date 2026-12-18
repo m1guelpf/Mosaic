@@ -204,11 +204,7 @@ private struct AgentTabPopoverRow: View {
 	}
 
 	private var monogram: String {
-		let host = URLResolver.displayHost(for: tab.url).nonEmptyTrimmed
-		if let ch = (host ?? tab.displayTitle.nonEmptyTrimmed)?.first, ch.isLetter || ch.isNumber {
-			return String(ch).uppercased()
-		}
-		return "·"
+		URLResolver.monogram(for: tab.url, title: tab.displayTitle) ?? "·"
 	}
 }
 

@@ -1069,6 +1069,11 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	func _webViewDidLosePointerLock(_: WKWebView) {
 		webView.overlayState.clearBanner(.pointerLocked)
 	}
+
+	@objc(_webView:didNotHandleWheelEvent:)
+	func _webView(_: WKWebView, didNotHandleWheelEvent event: NSEvent) {
+		webView.didNotHandleWheelEvent(event)
+	}
 }
 
 private extension SitePermissionState {

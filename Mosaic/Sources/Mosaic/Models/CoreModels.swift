@@ -390,6 +390,11 @@ enum URLResolver: Sendable {
 	static func resolvedTitle(_ title: String?, for url: URL) -> String {
 		title?.nonEmptyTrimmed ?? displayHost(for: url.absoluteString)
 	}
+
+	static func monogram(for urlString: String, title: String? = nil) -> String? {
+		let candidate = displayHost(for: urlString).nonEmptyTrimmed ?? title?.nonEmptyTrimmed
+		return candidate?.first(where: { $0.isLetter || $0.isNumber }).map { String($0).uppercased() }
+	}
 }
 
 struct SpaceTheme: Equatable, Hashable, Sendable, Identifiable {

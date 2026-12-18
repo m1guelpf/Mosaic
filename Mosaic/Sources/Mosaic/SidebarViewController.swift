@@ -1558,13 +1558,14 @@ final class SidebarViewController: NSViewController {
 
 	private func makeHistoryMenu(isBack: Bool) -> NSMenu? {
 		guard let webView = host?.activeTargetWebView else { return nil }
-		let entries = isBack ? Array(webView.backForwardList.backList.reversed().prefix(15)) : Array(webView.backForwardList.forwardList.prefix(15))
+		let entries = webView.backForwardEntries(back: isBack, limit: 15)
 		guard !entries.isEmpty else { return nil }
 		let menu = NSMenu()
 		for entry in entries {
 			let hostName = entry.url.host(percentEncoded: false) ?? ""
-			let raw = entry.title?.nonEmptyTrimmed ?? (hostName.isEmpty ? entry.url.absoluteString : hostName)
-			let item = menu.addAction(raw.count > 48 ? String(raw.prefix(47)) + "…" : raw) { [weak webView] in webView?.go(to: entry) }
+			let item = menu.addAction(entry.title.count > 48 ? String(entry.title.prefix(47)) + "…" : entry.title) { [weak webView] in
+				webView?.navigate(to: entry)
+			}
 			item.setVisibleImage((store.isPrivate ? nil : FaviconCache.shared.cachedImage(for: hostName)) ?? NSImage(systemSymbolName: "globe", accessibilityDescription: nil), size: NSSize(width: 16, height: 16))
 		}
 		return menu

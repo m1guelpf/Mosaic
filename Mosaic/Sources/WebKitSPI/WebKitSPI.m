@@ -11,6 +11,10 @@
 extern void WKContextSetCacheModel(const void *context, uint32_t cacheModel);
 extern void WKContextGarbageCollectJavaScriptObjects(const void *context);
 extern bool WKPageIsPlayingVideoInPictureInPicture(const void *page);
+extern bool WKPageIsPinnedToLeftSide(const void *page);
+extern bool WKPageIsPinnedToRightSide(const void *page);
+extern void WKPageSetRubberBandsAtLeft(const void *page, bool rubberBands);
+extern void WKPageSetRubberBandsAtRight(const void *page, bool rubberBands);
 extern void WKPageSetMayStartMediaWhenInWindow(const void *page, bool mayStart);
 extern void WKPageTerminate(const void *page);
 extern Boolean _CFHostIsDomainTopLevel(CFStringRef domain);
@@ -418,12 +422,16 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
     return [self _canTogglePictureInPicture];
 }
 
+static inline const void * _Nullable MosaicLivePageRef(WKWebView *webView) {
+    return webView._isClosed ? NULL : [webView _pageRefForTransitionToWKWebView];
+}
+
 - (BOOL)mosaic_isPictureInPictureActive {
     if (!self._isSuspended && !self.mosaic_isPageSuspended && [self _hasActiveVideoForControlsManager]) {
         [self _updateMediaPlaybackControlsManager];
     }
     if ([self _isPictureInPictureActive]) { return YES; }
-    const void *page = [self _pageRefForTransitionToWKWebView];
+    const void *page = MosaicLivePageRef(self);
     return page != NULL && WKPageIsPlayingVideoInPictureInPicture(page);
 }
 
@@ -433,8 +441,21 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
     [self _togglePictureInPicture];
 }
 
+- (BOOL)mosaic_isPinnedToLeftSide {
+    const void *page = MosaicLivePageRef(self);
+    return page == NULL || WKPageIsPinnedToLeftSide(page);
+}
+- (BOOL)mosaic_isPinnedToRightSide {
+    const void *page = MosaicLivePageRef(self);
+    return page == NULL || WKPageIsPinnedToRightSide(page);
+}
+- (void)mosaic_setHorizontalRubberBandingAtLeft:(BOOL)left right:(BOOL)right {
+    const void *page = MosaicLivePageRef(self);
+    if (page) { WKPageSetRubberBandsAtLeft(page, (bool)left); WKPageSetRubberBandsAtRight(page, (bool)right); }
+}
+
 - (void)mosaic_setMayStartMediaWhenInWindow:(BOOL)mayStart {
-    const void *page = [self _pageRefForTransitionToWKWebView];
+    const void *page = MosaicLivePageRef(self);
     if (page) { WKPageSetMayStartMediaWhenInWindow(page, (bool)mayStart); }
 }
 
@@ -447,8 +468,8 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
 }
 
 - (BOOL)mosaic_terminateWebProcess {
-    if (self._isClosed || self._webProcessIdentifier <= 0) { return NO; }
-    const void *page = [self _pageRefForTransitionToWKWebView];
+    if (self._webProcessIdentifier <= 0) { return NO; }
+    const void *page = MosaicLivePageRef(self);
     if (!page) { return NO; }
     WKPageTerminate(page);
     return YES;

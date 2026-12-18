@@ -398,6 +398,8 @@ final class PageOverlayView: NSView {
 		}
 	}
 
+	let navigationSwipe = NavigationSwipeOverlayView()
+	var isShowingError: Bool { !errorHost.isHidden }
 	private let model = Model()
 	private let errorHost: NSHostingView<PageErrorContent>
 	private let bannerHost: NSHostingView<PageBannerContent>
@@ -419,6 +421,7 @@ final class PageOverlayView: NSView {
 			$0.centerX.equalToSuperview()
 			$0.top.equalToSuperview().offset(12)
 		}
+		mountAutoresizing(navigationSwipe)
 	}
 
 	@available(*, unavailable)
@@ -431,6 +434,11 @@ final class PageOverlayView: NSView {
 		return hit === self ? nil : hit
 	}
 
+	override func swipe(with event: NSEvent) {
+		if !errorHost.isHidden, navigationSwipe.handleDiscreteSwipe(event) { return }
+		super.swipe(with: event)
+	}
+
 	func retarget(_ webView: MosaicWebView?) {
 		if model.webView !== webView {
 			overlayObservation?.cancel()
@@ -441,6 +449,7 @@ final class PageOverlayView: NSView {
 				overlayObservation = observe { [weak self] in self?.syncVisibility() }
 			}
 		}
+		navigationSwipe.retarget(webView)
 		syncVisibility()
 	}
 
@@ -455,8 +464,10 @@ final class PageOverlayView: NSView {
 	}
 
 	private func syncVisibility() {
-		errorHost.isHidden = (model.overlayState?.error == nil)
+		let showingError = model.overlayState?.error != nil
+		errorHost.isHidden = !showingError
 		bannerHost.isHidden = (model.overlayState?.banner == nil)
+		navigationSwipe.setErrorOverlayVisible(showingError)
 	}
 }
 

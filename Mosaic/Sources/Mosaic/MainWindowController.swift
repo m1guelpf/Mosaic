@@ -339,7 +339,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		}
 		await UpdateRelaunchTransition.playExit(
 			of: window,
-			webView: pageOverlay.isHidden ? activeTargetWebView : nil,
+			webView: pageOverlay.isShowingError ? nil : activeTargetWebView,
 			alongside: work
 		)
 	}
