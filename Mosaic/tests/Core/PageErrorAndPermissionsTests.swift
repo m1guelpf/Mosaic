@@ -63,14 +63,24 @@ extension CoreSuite {
 			let (profileA, profileB) = (UUID(), UUID())
 			let (leaf1, leaf2) = (Data([1, 2, 3, 4]), Data([5, 6, 7, 8]))
 
+			var hashEvaluations = 0
+			let evaluateLeaf: (Data) -> Data = { hashEvaluations += 1; return $0 }
+
+			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileA, host: "bad.local") { evaluateLeaf(leaf1) })
+			#expect(hashEvaluations == 0)
+
 			runtime.allowCertificateException(profileID: profileA, host: "BAD.local", leafSHA256: leaf1)
-			#expect(runtime.isCertificateExceptionAllowed(profileID: profileA, host: "bad.local", leafSHA256: leaf1))
-			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileB, host: "bad.local", leafSHA256: leaf1))
-			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileA, host: "other.local", leafSHA256: leaf1))
-			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileA, host: "bad.local", leafSHA256: leaf2))
+			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileA, host: "other.local") { evaluateLeaf(leaf1) })
+			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileB, host: "bad.local") { evaluateLeaf(leaf1) })
+			#expect(hashEvaluations == 0)
+
+			#expect(runtime.isCertificateExceptionAllowed(profileID: profileA, host: "bad.local") { evaluateLeaf(leaf1) })
+			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileA, host: "bad.local") { evaluateLeaf(leaf2) })
+			#expect(hashEvaluations == 2)
 
 			runtime.releasePrivateDataStore(for: profileA)
-			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileA, host: "bad.local", leafSHA256: leaf1))
+			#expect(!runtime.isCertificateExceptionAllowed(profileID: profileA, host: "bad.local") { evaluateLeaf(leaf1) })
+			#expect(hashEvaluations == 2)
 		}
 	}
 }

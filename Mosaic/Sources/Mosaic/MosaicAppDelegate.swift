@@ -86,6 +86,9 @@ final class AppSession {
 				NSApp.activate()
 			}
 		}
+		webNotificationManager.onPermissionChanged = { [weak mainWindowController] permission, host, profileID in
+			mainWindowController?.syncNotificationPermission(permission, for: host, profileID: profileID)
+		}
 	}
 
 	func start() {

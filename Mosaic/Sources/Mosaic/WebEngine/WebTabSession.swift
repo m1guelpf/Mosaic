@@ -252,14 +252,14 @@ final class WebTabSession: MosaicWebViewDelegate {
 		}
 		if navigationAction.targetFrame?.isMainFrame != false, let url = navigationAction.request.url {
 			if !isPrivate,
-			   let resolved = runtime.extensionManager?.resolveExtensionNavigationURL(url, profileID: profileID),
-			   !(url.isWebExtension && webView.url?.isSameWebExtensionOrigin(as: resolved) == true)
+			   let resolved = await runtime.extensionManager?.resolveExtensionNavigationURLAsync(url, profileID: profileID),
+			   self.webView.extensionBaseURL?.isSameWebExtensionOrigin(as: resolved) != true
 			{
 				let tabID = self.tabID
 				Task { @MainActor [weak self] in self?.host?.loadURL(resolved, in: tabID, ensureLoaded: true) }
 				return .cancel
 			}
-			if let currentURL = webView.url, currentURL.isWebExtension, !currentURL.isSameWebExtensionOrigin(as: url) {
+			if let currentURL = self.webView.extensionBaseURL ?? webView.url, currentURL.isWebExtension, !currentURL.isSameWebExtensionOrigin(as: url) {
 				host?.openTab(url: url, select: true, source: (tabID, 0))
 				return .cancel
 			}

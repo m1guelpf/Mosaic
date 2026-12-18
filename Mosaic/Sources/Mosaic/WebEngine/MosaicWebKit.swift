@@ -21,10 +21,9 @@ final class MosaicEngineRuntime {
 		let origin: URL
 	}
 
-	private struct CertificateExceptionKey: Hashable {
+	private struct CertificateHostKey: Hashable {
 		let profileID: UUID
 		let host: String
-		let leafSHA256: Data
 	}
 
 	private static let preconnectTTL: TimeInterval = 15
@@ -32,7 +31,7 @@ final class MosaicEngineRuntime {
 	private var persistentDataStores: [UUID: WKWebsiteDataStore] = [:]
 	private var privateDataStores: [UUID: WKWebsiteDataStore] = [:]
 	private var recentPreconnects: [PreconnectKey: Date] = [:]
-	private var allowedCertificateExceptions: Set<CertificateExceptionKey> = []
+	private var allowedCertificateExceptions: [CertificateHostKey: Set<Data>] = [:]
 	private let networkRecoveryViews = NSHashTable<MosaicWebView>.weakObjects()
 	private var networkMonitor: NWPathMonitor?
 	private var lastNetworkSatisfied: Bool?
@@ -97,14 +96,14 @@ final class MosaicEngineRuntime {
 
 	func releasePrivateDataStore(for profileID: UUID) {
 		privateDataStores.removeValue(forKey: profileID)
-		allowedCertificateExceptions = allowedCertificateExceptions.filter { $0.profileID != profileID }
+		allowedCertificateExceptions = allowedCertificateExceptions.filter { $0.key.profileID != profileID }
 	}
 
 	func releasePersistentDataStore(for profileID: UUID) {
 		persistentDataStores.removeValue(forKey: profileID)
 		visitedLinkStores.removeValue(forKey: profileID)
 		recentPreconnects = recentPreconnects.filter { $0.key.profileID != profileID }
-		allowedCertificateExceptions = allowedCertificateExceptions.filter { $0.profileID != profileID }
+		allowedCertificateExceptions = allowedCertificateExceptions.filter { $0.key.profileID != profileID }
 		Task {
 			try? await WKWebsiteDataStore.remove(forIdentifier: profileID)
 		}
@@ -113,11 +112,14 @@ final class MosaicEngineRuntime {
 	func allowCertificateException(profileID: UUID, host: String, leafSHA256: Data) {
 		let normalized = host.lowercased()
 		guard !normalized.isEmpty else { return }
-		allowedCertificateExceptions.insert(CertificateExceptionKey(profileID: profileID, host: normalized, leafSHA256: leafSHA256))
+		allowedCertificateExceptions[CertificateHostKey(profileID: profileID, host: normalized), default: []].insert(leafSHA256)
 	}
 
-	func isCertificateExceptionAllowed(profileID: UUID, host: String, leafSHA256: Data) -> Bool {
-		allowedCertificateExceptions.contains(CertificateExceptionKey(profileID: profileID, host: host.lowercased(), leafSHA256: leafSHA256))
+	func isCertificateExceptionAllowed(profileID: UUID, host: String, leafSHA256: () -> Data?) -> Bool {
+		guard !allowedCertificateExceptions.isEmpty,
+		      let hashes = allowedCertificateExceptions[CertificateHostKey(profileID: profileID, host: host.lowercased())],
+		      let hash = leafSHA256() else { return false }
+		return hashes.contains(hash)
 	}
 
 	func watchNetworkRecovery(for webView: MosaicWebView) {
@@ -167,12 +169,8 @@ final class MosaicEngineRuntime {
 		profileID: UUID,
 		isPrivate: Bool,
 		extensionProfileID: UUID? = nil,
-		processDisplayName: String = "Mosaic Web Content",
-		url: URL? = nil
+		processDisplayName: String = "Mosaic Web Content"
 	) -> WKWebViewConfiguration {
-		if let url, let extConfig = extensionManager?.webViewConfiguration(for: url, profileID: profileID) {
-			return extConfig
-		}
 		let configuration = WKWebViewConfiguration()
 		configuration.mediaTypesRequiringUserActionForPlayback = .audio
 		configuration.writingToolsBehavior = .none
@@ -183,7 +181,7 @@ final class MosaicEngineRuntime {
 			extensionManager?.attach(to: configuration, profileID: extProfileID, isPrivate: isPrivate)
 		}
 		if !isPrivate {
-			notificationManager?.attach(to: controller, profileID: profileID, initialURL: url)
+			notificationManager?.attach(to: controller, profileID: profileID)
 		} else {
 			WebNotificationManager.attachPrivateDeniedScript(to: controller)
 		}
@@ -212,13 +210,19 @@ final class MosaicEngineRuntime {
 		url: URL? = nil,
 		existingConfiguration: WKWebViewConfiguration? = nil
 	) -> MosaicWebView {
-		let config = existingConfiguration ?? makeConfiguration(
+		let extTarget = existingConfiguration == nil ? url.flatMap { extensionManager?.webViewConfiguration(for: $0, profileID: profileID) } : nil
+		let config = existingConfiguration ?? extTarget?.configuration ?? makeConfiguration(
 			profileID: profileID, isPrivate: isPrivate, extensionProfileID: extensionProfileID,
-			processDisplayName: processDisplayName, url: url
+			processDisplayName: processDisplayName
 		)
 		let webView = MosaicWebView(configuration: config)
-		if existingConfiguration == nil, url?.isWebExtension != true {
+		if let extTarget {
+			webView.extensionBaseURL = extTarget.baseURL
+		} else if existingConfiguration == nil {
 			webView.appliedContentRuleState = (!contentRuleLists.isEmpty, contentRuleGeneration)
+			if !isPrivate, let host = url.flatMap(WebNotificationManager.eligibleHost(for:)) {
+				notificationManager?.syncPermission(for: host, profileID: profileID, on: webView)
+			}
 		}
 		return webView
 	}
@@ -230,6 +234,8 @@ final class MosaicWebView: WKWebView {
 	private var fullscreenObservation: NSKeyValueObservation?
 	private var networkInspectorTask: Task<Void, Never>?
 	var appliedContentRuleState: (enabled: Bool, generation: Int)?
+	var syncedNotificationPermissions: [String: SitePermissionState] = [:]
+	var extensionBaseURL: URL?
 	var hasCommittedNavigation = false
 	var pendingMainFrameURL: URL?
 	let overlayState = PageOverlayState()

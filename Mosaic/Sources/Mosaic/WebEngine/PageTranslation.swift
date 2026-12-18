@@ -429,17 +429,21 @@ final class PageTranslationController {
 	private static var declinedLowLatencyPairs: Set<String> = []
 	private static let languageSampleScript = """
 	(() => {
-		const htmlLang = document.documentElement?.lang || '';
+		const htmlLang = (document.documentElement?.lang || '').trim();
 		if (!document.body) return { htmlLang, sample: '' };
-		const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-		const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'MATH']);
+		const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'MATH', 'NAV']);
+		const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+			acceptNode(node) {
+				if (node.nodeType === Node.ELEMENT_NODE) return skip.has(node.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+				return NodeFilter.FILTER_ACCEPT;
+			}
+		});
 		let sample = '', node;
-		while ((node = walker.nextNode()) && sample.length < 3000) {
-			if (!node.parentElement || skip.has(node.parentElement.tagName)) continue;
+		while ((node = walker.nextNode()) && sample.length < 1000) {
 			const text = (node.nodeValue || '').trim();
 			if (text.length >= 2) sample += (sample ? ' ' : '') + text;
 		}
-		return { htmlLang, sample: sample.slice(0, 3000) };
+		return { htmlLang, sample: sample.slice(0, 1000) };
 	})()
 	"""
 
@@ -481,6 +485,7 @@ final class PageTranslationController {
 		guard let webView, webView.isInteractivePage, webView.pageError == nil,
 		      let url = webView.url, url.isHTTPOrHTTPS, let host = url.normalizedHost else { return }
 		let continuation = siteContinuation
+		guard continuation != nil || !isSuppressed(host: host) else { return }
 		siteContinuation?.forceNextLoad = false
 
 		cancelWork()
@@ -576,7 +581,10 @@ final class PageTranslationController {
 	private func detectPageLanguage() async -> (source: Locale.Language, supported: [Locale.Language])? {
 		guard let webView, webView.isInteractivePage, webView.pageError == nil,
 		      let raw = try? await webView.evaluateJavaScript(Self.languageSampleScript, in: nil, contentWorld: .defaultClient) as? [String: Any],
-		      let detected = TranslationLanguages.detectLanguage(htmlLang: raw["htmlLang"] as? String, sampleText: raw["sample"] as? String ?? "") else { return nil }
+		      let detected = TranslationLanguages.detectLanguage(htmlLang: raw["htmlLang"] as? String, sampleText: raw["sample"] as? String ?? "") else
+		{
+			return nil
+		}
 		let supported = await TranslationLanguages.supported()
 		guard let canonical = TranslationLanguages.canonicalSupported(detected, in: supported) else { return nil }
 		return (canonical, supported)
@@ -585,18 +593,16 @@ final class PageTranslationController {
 	private func detectAndEvaluate(host: String, continuation: SiteContinuation?) async {
 		guard let (detected, supported) = await detectPageLanguage(), !Task.isCancelled else { return }
 
-		if let continuation,
-		   DomainClassifier.registrableDomain(for: host) == continuation.domain,
-		   let target = TranslationLanguages.canonicalSupported(continuation.target, in: supported),
+		if let cont = continuation,
+		   let target = TranslationLanguages.canonicalSupported(cont.target, in: supported),
 		   !target.matchesTranslationGroup(detected),
-		   continuation.forceNextLoad || (!isSuppressed(host: host) && detected.matchesTranslationGroup(continuation.source))
+		   cont.forceNextLoad || detected.matchesTranslationGroup(cont.source)
 		{
-			startTranslation(source: detected, target: target, allowDownloadPrompt: continuation.forceNextLoad)
+			startTranslation(source: detected, target: target, allowDownloadPrompt: cont.forceNextLoad)
 			return
 		}
 
-		guard !isSuppressed(host: host),
-		      !TranslationLanguages.isPreferredUserLanguage(detected),
+		guard !isSuppressed(host: host), !TranslationLanguages.isPreferredUserLanguage(detected),
 		      let suggested = TranslationLanguages.preferredTarget(excluding: detected, supported: supported) else { return }
 		state = .available(source: detected, suggestedTarget: suggested)
 	}

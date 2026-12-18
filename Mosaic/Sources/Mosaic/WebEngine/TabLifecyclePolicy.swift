@@ -1,46 +1,48 @@
-import Darwin
 import Foundation
 
-struct ThermalAndPowerBudget: Equatable, Sendable {
-	let softLiveTabCap: Int
-	let suspendAfterSeconds: TimeInterval
-	let hibernateAfterSeconds: TimeInterval
+enum MemoryPressureLevel: Int, Comparable, Hashable, Sendable {
+	case normal, warning, critical
+	static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
 
-	static func current() -> ThermalAndPowerBudget {
+struct TabLifecycleBudget: Equatable, Sendable {
+	/// Idle background tabs at or above 1.5 GiB hibernate proactively once past the suspend threshold.
+	static let heavyTabBytes: UInt64 = 1536 * 1024 * 1024
+	static let warningLiveTabCap = 6
+	static let warningHibernateAfter: TimeInterval = 1200
+
+	let liveTabCap: Int
+	let suspendAfter: TimeInterval
+	let hibernateAfter: TimeInterval
+	let footprintLimitBytes: UInt64
+
+	static func current() -> Self {
 		let info = ProcessInfo.processInfo
-		return forState(thermalState: info.thermalState, isLowPowerMode: info.isLowPowerModeEnabled)
+		return forState(thermalState: info.thermalState, isLowPowerMode: info.isLowPowerModeEnabled, physicalMemoryBytes: info.physicalMemory)
 	}
 
 	static func forState(
 		thermalState: ProcessInfo.ThermalState,
-		isLowPowerMode: Bool
-	) -> ThermalAndPowerBudget {
-		if isLowPowerMode || thermalState == .critical {
-			return ThermalAndPowerBudget(
-				softLiveTabCap: 6,
-				suspendAfterSeconds: 120,
-				hibernateAfterSeconds: 480
-			)
+		isLowPowerMode: Bool,
+		physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+	) -> Self {
+		let giB: UInt64 = 1024 * 1024 * 1024
+		let footprintLimit = min(12 * giB, max(2560 * 1024 * 1024, (physicalMemoryBytes * 3) / 20))
+		let (normalCap, seriousCap) = switch physicalMemoryBytes / giB {
+			case ..<24: (16, 10)
+			case ..<96: (32, 16)
+			default: (48, 16)
 		}
-		if thermalState == .serious {
-			return ThermalAndPowerBudget(
-				softLiveTabCap: 10,
-				suspendAfterSeconds: 180,
-				hibernateAfterSeconds: 720
-			)
-		}
-		return ThermalAndPowerBudget(
-			softLiveTabCap: 16,
-			suspendAfterSeconds: 300,
-			hibernateAfterSeconds: 1200
-		)
+		let (cap, suspend, hibernate): (Int, TimeInterval, TimeInterval) =
+			if isLowPowerMode || thermalState == .critical {
+				(warningLiveTabCap, 120, warningHibernateAfter)
+			} else if thermalState == .serious {
+				(seriousCap, 180, 3600)
+			} else {
+				(normalCap, 300, 10800)
+			}
+		return Self(liveTabCap: cap, suspendAfter: suspend, hibernateAfter: hibernate, footprintLimitBytes: footprintLimit)
 	}
-}
-
-enum MemoryPressureLevel: Equatable, Hashable, Sendable {
-	case normal
-	case warning
-	case critical
 }
 
 struct TabLifecycleCandidate: Equatable, Sendable {
@@ -48,139 +50,100 @@ struct TabLifecycleCandidate: Equatable, Sendable {
 	let kind: TabKind
 	let sleepState: TabSleepState
 	let idleSince: Date
-	var isActive = false
-	var isAudioPlaying = false
-	var isPictureInPicture = false
-	var hasActiveMediaCapture = false
-	var hasActiveDownload = false
+	var isExempt = false
 	var isHibernationProtected = false
 	var physicalFootprintBytes: UInt64 = 0
 	var runningServiceWorkers = false
 	var sharedProcessWebViewCount = 1
 
-	var isStrictlyExempt: Bool {
-		isActive || isAudioPlaying || isPictureInPicture || hasActiveMediaCapture || hasActiveDownload
-	}
-
-	var isProtectedFavorite: Bool {
-		kind == .favorite
+	var proportionalFootprintBytes: UInt64 {
+		physicalFootprintBytes / UInt64(max(1, sharedProcessWebViewCount))
 	}
 }
 
 struct TabLifecycleDecision: Equatable, Sendable {
-	let toSuspend: [UUID]
-	let toHibernate: [UUID]
+	static let empty = Self()
+	var toSuspend: [UUID] = []
+	var toHibernate: [UUID] = []
 }
 
 enum TabLifecyclePlanner: Sendable {
-	/// Proactively tighten live background tabs when total WebContent footprint crosses 25% of physical RAM (clamped 2.5 GB–8 GB).
-	static func softTotalFootprintWarningBytes(
-		physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
-	) -> UInt64 {
-		let quarter = physicalMemoryBytes / 4
-		let minBytes: UInt64 = 2560 * 1024 * 1024
-		let maxBytes: UInt64 = 8 * 1024 * 1024 * 1024
-		return min(maxBytes, max(minBytes, quarter))
-	}
-
-	/// Allow idle protected Favorites at or above 1.5 GB to Tier-1 suspend (keeps DOM/scroll intact; never hibernates unless critical).
-	static let heavyFavoriteSuspendThresholdBytes: UInt64 = 1536 * 1024 * 1024
-
 	static func evictionScore(for candidate: TabLifecycleCandidate, now: Date) -> Double {
 		let idleSeconds = max(0, now.timeIntervalSince(candidate.idleSince))
-		let sharedDivisor = Double(max(1, candidate.sharedProcessWebViewCount))
-		let footprintMB = Double(candidate.physicalFootprintBytes) / (1024 * 1024)
-		let reclaimableWeight = (footprintMB / sharedDivisor) / 80.0
-		let ageWeight = idleSeconds / 300.0
-		let suspendedBonus = candidate.sleepState == .suspended ? 0.5 : 0.0
-		let workerPenalty = candidate.runningServiceWorkers ? -0.75 : 0.0
-		let kindBias: Double =
-			switch candidate.kind {
-				case .today, .agent: 1.0
-				case .pinned: 0.0
-				case .favorite: -1.5
-			}
-		return reclaimableWeight + ageWeight + suspendedBonus + workerPenalty + kindBias
-	}
-
-	private static func rankForEviction(_ list: [TabLifecycleCandidate], now: Date) -> [TabLifecycleCandidate] {
-		list.sorted { lhs, rhs in
-			let ls = evictionScore(for: lhs, now: now)
-			let rs = evictionScore(for: rhs, now: now)
-			return ls != rs ? ls > rs : lhs.idleSince < rhs.idleSince
+		let reclaimableMB = Double(candidate.proportionalFootprintBytes) / (1024 * 1024)
+		let kindBias: Double = switch candidate.kind {
+			case .today, .agent: 1.0
+			case .pinned: 0.0
+			case .favorite: -1.5
 		}
-	}
-
-	static func physicalFootprintBytes(for pid: pid_t) -> UInt64 {
-		guard pid > 0 else { return 0 }
-		var usage = rusage_info_v4()
-		let status = withUnsafeMutablePointer(to: &usage) { pointer in
-			pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-				proc_pid_rusage(pid, RUSAGE_INFO_V4, rebound)
-			}
-		}
-		return status == 0 ? usage.ri_phys_footprint : 0
+		return (reclaimableMB / 80.0)
+			+ log2(1.0 + idleSeconds / 300.0)
+			+ (candidate.sleepState == .suspended ? 0.5 : 0.0)
+			+ (candidate.runningServiceWorkers ? -0.75 : 0.0)
+			+ kindBias
 	}
 
 	static func plan(
 		candidates: [TabLifecycleCandidate],
 		now: Date,
-		budget: ThermalAndPowerBudget,
+		budget: TabLifecycleBudget,
 		pressure: MemoryPressureLevel,
-		totalWebContentFootprintBytes: UInt64 = 0,
-		softFootprintWarningBytes: UInt64 = softTotalFootprintWarningBytes()
+		totalWebContentFootprintBytes: UInt64 = 0
 	) -> TabLifecycleDecision {
 		let live = candidates.filter(\.sleepState.isLive)
+		let rank: ([TabLifecycleCandidate]) -> [TabLifecycleCandidate] = {
+			$0.sorted {
+				let (ls, rs) = (evictionScore(for: $0, now: now), evictionScore(for: $1, now: now))
+				return ls != rs ? ls > rs : $0.idleSince < $1.idleSince
+			}
+		}
 
+		// Emergency: OS critical pressure evicts every hibernatable tab (including Favorites).
 		if pressure == .critical {
-			let evict = rankForEviction(live.filter { !$0.isStrictlyExempt && !$0.isHibernationProtected }, now: now).map(\.tabID)
-			return TabLifecycleDecision(toSuspend: [], toHibernate: evict)
+			let evict = rank(live.filter { !$0.isExempt && !$0.isHibernationProtected }).map(\.tabID)
+			return TabLifecycleDecision(toHibernate: evict)
 		}
 
-		let effectivePressure: MemoryPressureLevel =
-			if pressure == .normal, totalWebContentFootprintBytes >= softFootprintWarningBytes {
-				.warning
-			} else {
-				pressure
-			}
-
+		let hibernateAfter = pressure == .warning ? min(budget.hibernateAfter, TabLifecycleBudget.warningHibernateAfter) : budget.hibernateAfter
+		let cap = pressure == .warning ? min(budget.liveTabCap, TabLifecycleBudget.warningLiveTabCap) : budget.liveTabCap
+		let overFootprint = budget.footprintLimitBytes > 0 && totalWebContentFootprintBytes >= budget.footprintLimitBytes
+		let footprintTarget = (budget.footprintLimitBytes * 4) / 5
+		var projectedFootprint = totalWebContentFootprintBytes
 		var toHibernate: [UUID] = []
-		var hibernateSet: Set<UUID> = []
+		var hibernated: Set<UUID> = []
 
-		let eligible = live.filter { !$0.isStrictlyExempt && !$0.isProtectedFavorite && !$0.isHibernationProtected }
-
-		let expired = eligible
-			.filter { now.timeIntervalSince($0.idleSince) >= budget.hibernateAfterSeconds }
-			.sorted { $0.idleSince < $1.idleSince }
-		for candidate in expired {
+		func evict(_ candidate: TabLifecycleCandidate) {
 			toHibernate.append(candidate.tabID)
-			hibernateSet.insert(candidate.tabID)
+			hibernated.insert(candidate.tabID)
+			projectedFootprint -= min(projectedFootprint, candidate.proportionalFootprintBytes)
 		}
 
-		let targetCap =
-			effectivePressure == .warning
-				? min(6, budget.softLiveTabCap)
-				: budget.softLiveTabCap
+		let eligible = live.filter { !$0.isExempt && $0.kind != .favorite && !$0.isHibernationProtected }
 
-		let remainingCount = live.count - hibernateSet.count
-		if remainingCount > targetCap {
-			let ranked = rankForEviction(eligible.filter { !hibernateSet.contains($0.tabID) }, now: now)
-			for candidate in ranked.prefix(remainingCount - targetCap) {
-				toHibernate.append(candidate.tabID)
-				hibernateSet.insert(candidate.tabID)
+		// 1. Hibernate abandoned tabs (idle backstop) and individual runaway tabs (>= 1.5 GiB).
+		eligible
+			.filter {
+				let idle = now.timeIntervalSince($0.idleSince)
+				return idle >= hibernateAfter || (idle >= budget.suspendAfter && $0.proportionalFootprintBytes >= TabLifecycleBudget.heavyTabBytes)
 			}
+			.sorted { $0.idleSince < $1.idleSince }
+			.forEach(evict)
+
+		// 2. Reclaim until within both the live-tab cap and (when triggered) 80% of the footprint ceiling.
+		for candidate in rank(eligible.filter { !hibernated.contains($0.tabID) }) {
+			let overCap = (live.count - hibernated.count) > cap
+			let needFootprint = overFootprint && projectedFootprint > footprintTarget
+			guard overCap || needFootprint else { break }
+			if !overCap, candidate.proportionalFootprintBytes == 0 { continue }
+			evict(candidate)
 		}
 
-		let suspendPool = live.filter { candidate in
-			guard !candidate.isStrictlyExempt, !hibernateSet.contains(candidate.tabID), candidate.sleepState == .warm, now.timeIntervalSince(candidate.idleSince) >= budget.suspendAfterSeconds else {
-				return false
+		// 3. Tier-1 suspend remaining idle warm tabs (including Favorites; preserves DOM and scroll position).
+		let toSuspend = live
+			.filter {
+				!$0.isExempt && !hibernated.contains($0.tabID) && $0.sleepState == .warm
+					&& now.timeIntervalSince($0.idleSince) >= budget.suspendAfter
 			}
-			if candidate.isProtectedFavorite {
-				return candidate.physicalFootprintBytes >= heavyFavoriteSuspendThresholdBytes
-			}
-			return true
-		}
-		let toSuspend = suspendPool
 			.sorted { $0.idleSince < $1.idleSince }
 			.map(\.tabID)
 

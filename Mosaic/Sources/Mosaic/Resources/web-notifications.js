@@ -10,9 +10,7 @@
   if (!lockedDenied && (!handler || typeof handler.postMessage !== 'function')) return;
   Object.defineProperty(window, '__mosaicNotificationsInstalled', { value: true });
 
-  const seed = window.__mosaicSeedNotification;
-  try { delete window.__mosaicSeedNotification; } catch {}
-  let currentPermission = lockedDenied ? 'denied' : ((Array.isArray(seed) && host === seed[0]) ? seed[1] : 'default');
+  let currentPermission = lockedDenied ? 'denied' : 'default';
   const toAPIState = p => (p === 'granted' ? 'granted' : (p === 'denied' ? 'denied' : 'prompt'));
   const instances = new Map();
   const statusRefs = new Set();
@@ -54,9 +52,6 @@
       },
       configurable: true,
     });
-    Promise.resolve(handler.postMessage({ type: 'query' }))
-      .then(res => { if (res && typeof res.permission === 'string') updatePermission(res.permission); })
-      .catch(() => {});
   }
 
   class MosaicNotification extends EventTarget {
@@ -171,9 +166,15 @@
       Object.defineProperty(navigator.permissions, 'query', {
         value: desc => {
           if (desc && desc.name === 'notifications') {
-            const st = new MosaicPermissionStatus(toAPIState(currentPermission));
-            statusRefs.add(new WeakRef(st));
-            return Promise.resolve(st);
+            const makeStatus = () => {
+              const st = new MosaicPermissionStatus(toAPIState(currentPermission));
+              statusRefs.add(new WeakRef(st));
+              return st;
+            };
+            if (lockedDenied) return Promise.resolve(makeStatus());
+            return Promise.resolve(handler.postMessage({ type: 'query' }))
+              .then(res => { if (res && typeof res.permission === 'string') updatePermission(res.permission); return makeStatus(); })
+              .catch(makeStatus);
           }
           return origQuery(desc);
         },

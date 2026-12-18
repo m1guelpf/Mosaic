@@ -264,7 +264,7 @@ extension LiveSuite {
 				#expect(await webView.suspendPage())
 				#expect(webView.isSuspendedPage && !webView.isInteractivePage)
 				#expect(await webView.snapshot() == nil)
-				WebNotificationManager.pushPermission(.granted, to: webView)
+				WebNotificationManager.syncPermission(.granted, for: "127.0.0.1", on: webView, live: true)
 				try await Task.sleep(for: .milliseconds(400))
 				#expect(webView.isSuspendedPage && webView.translation.state == .none)
 			}

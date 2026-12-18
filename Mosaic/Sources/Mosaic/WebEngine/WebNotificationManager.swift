@@ -188,6 +188,7 @@ final class WebNotificationManager {
 
 	var hostWindowProvider: () -> NSWindow? = { nil }
 	var onFocusWebView: ((WKWebView) -> Void)?
+	var onPermissionChanged: ((_ permission: SitePermissionState, _ host: String, _ profileID: UUID) -> Void)?
 	var permissionPromptHandler: (@MainActor (String) async -> Bool)?
 
 	init(store: BrowserStore, notifications: (any NotificationCenterClient)? = nil) {
@@ -228,23 +229,13 @@ final class WebNotificationManager {
 		forMainFrameOnly: true
 	)
 
-	func attach(to controller: WKUserContentController, profileID: UUID, initialURL: URL? = nil) {
+	func attach(to controller: WKUserContentController, profileID: UUID) {
 		let proxy = proxiesByProfile[profileID] ?? {
 			let p = WeakNotificationMessageProxy(owner: self, profileID: profileID)
 			proxiesByProfile[profileID] = p
 			return p
 		}()
 		controller.addScriptMessageHandler(proxy, contentWorld: .page, name: Self.messageHandlerName)
-		if let seedHost = initialURL.flatMap(Self.eligibleHost(for:)) {
-			let perm = store.sitePermission(.notifications, for: seedHost, profileID: profileID)
-			if perm != .default {
-				controller.addUserScript(WKUserScript(
-					source: "window.__mosaicSeedNotification = [\(seedHost.jsonEncoded), \(perm.rawValue.jsonEncoded)];",
-					injectionTime: .atDocumentStart,
-					forMainFrameOnly: true
-				))
-			}
-		}
 		if let script = Self.sharedUserScript {
 			controller.addUserScript(script)
 		}
@@ -257,17 +248,23 @@ final class WebNotificationManager {
 		}
 	}
 
-	static func pushPermission(_ permission: SitePermissionState, to webView: WKWebView) {
-		if webView.isInteractivePage {
-			webView.callAsyncJavaScript("window.__mosaicSetNotificationPermission?.(perm);", arguments: ["perm": permission.rawValue], in: nil, in: .page)
-		}
-		if let host = webView.url.flatMap(eligibleHost(for:)) {
+	static func syncPermission(_ permission: SitePermissionState, for host: String, on webView: MosaicWebView, live: Bool = false) {
+		let normalized = host.lowercased()
+		if (webView.syncedNotificationPermissions[normalized] ?? .default) != permission {
+			webView.syncedNotificationPermissions[normalized] = permission
 			webView.configuration.userContentController.addUserScript(WKUserScript(
-				source: "if (location.hostname.toLowerCase() === \(host.jsonEncoded)) window.__mosaicSetNotificationPermission?.(\(permission.rawValue.jsonEncoded));",
+				source: "if (location.hostname.toLowerCase() === \(normalized.jsonEncoded)) window.__mosaicSetNotificationPermission?.(\(permission.rawValue.jsonEncoded));",
 				injectionTime: .atDocumentStart,
 				forMainFrameOnly: true
 			))
 		}
+		if live, webView.isInteractivePage {
+			webView.callAsyncJavaScript("window.__mosaicSetNotificationPermission?.(perm);", arguments: ["perm": permission.rawValue], in: nil, in: .page)
+		}
+	}
+
+	func syncPermission(for host: String, profileID: UUID, on webView: MosaicWebView, live: Bool = false) {
+		Self.syncPermission(store.sitePermission(.notifications, for: host, profileID: profileID), for: host, on: webView, live: live)
 	}
 
 	func removeNotifications(for webView: WKWebView) {
@@ -289,7 +286,11 @@ final class WebNotificationManager {
 				return (["permission": store.sitePermission(.notifications, for: host, profileID: profileID).rawValue], nil)
 
 			case "requestPermission":
-				return (["permission": await resolvePermissionRequest(for: host, profileID: profileID, window: message.webView?.window).rawValue], nil)
+				let perm = await resolvePermissionRequest(for: host, profileID: profileID, window: message.webView?.window)
+				if let webView = message.webView as? MosaicWebView {
+					Self.syncPermission(perm, for: host, on: webView)
+				}
+				return (["permission": perm.rawValue], nil)
 
 			case "show":
 				guard store.sitePermission(.notifications, for: host, profileID: profileID) == .granted else {
@@ -343,6 +344,7 @@ final class WebNotificationManager {
 			let allowed = await self.confirmPermission(for: host, window: window)
 			let resolved: SitePermissionState = allowed ? .granted : .denied
 			self.store.setSitePermission(.notifications, to: resolved, for: host, profileID: profileID)
+			self.onPermissionChanged?(resolved, host, profileID)
 			if allowed {
 				await self.ensureClient().requestAuthorizationIfNeeded()
 			}

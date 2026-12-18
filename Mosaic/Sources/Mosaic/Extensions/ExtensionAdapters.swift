@@ -155,7 +155,7 @@ final class MosaicExtensionTabAdapter: NSObject, WKWebExtensionTab {
 	let profileID: UUID
 	weak var host: (any ExtensionBrowserHost)?
 	weak var windowAdapter: MosaicExtensionWindowAdapter?
-	private weak var popupWebView: WKWebView?
+	private(set) weak var popupWebView: WKWebView?
 	private let initialPopupURL: URL?
 	private let onClose: (@MainActor () -> Void)?
 
@@ -188,8 +188,12 @@ final class MosaicExtensionTabAdapter: NSObject, WKWebExtensionTab {
 		popupWebView?.title ?? info?.title
 	}
 
+	var popupURL: URL? {
+		popupWebView?.url ?? initialPopupURL
+	}
+
 	func url(for _: WKWebExtensionContext) -> URL? {
-		windowAdapter?.kind == .popup ? (popupWebView?.url ?? initialPopupURL) : info?.url
+		windowAdapter?.kind == .popup ? popupURL : info?.url
 	}
 
 	func indexInWindow(for _: WKWebExtensionContext) -> Int {
@@ -305,6 +309,32 @@ final class ExtensionWindowRegistry {
 		openedTabIDs.formUnion(ids)
 	}
 
+	private static func appendURLs(current: URL?, webView: WKWebView?, isPrivate: Bool, to result: inout [(URL, Bool)]) {
+		if let current {
+			result.append((current, isPrivate))
+		}
+		if let mv = webView as? MosaicWebView, mv.isLoading, let pending = mv.pendingMainFrameURL, pending != current {
+			result.append((pending, isPrivate))
+		}
+	}
+
+	func liveURLs(for controllerProfileID: UUID) -> [(url: URL, isPrivate: Bool)] {
+		var result: [(URL, Bool)] = []
+		for win in windowAdapters(for: controllerProfileID, includePrivate: true) {
+			if let popupTabID = win.popupTabID {
+				if let tab = tabsByID[popupTabID] {
+					Self.appendURLs(current: tab.popupURL, webView: tab.popupWebView, isPrivate: win.isPrivate, to: &result)
+				}
+			} else if let host = win.host {
+				for tabID in host.extensionTabIDs(for: win.hostProfileID) {
+					let webView = host.extensionWebView(for: tabID)
+					Self.appendURLs(current: webView?.url ?? host.extensionTabInfo(for: tabID)?.url, webView: webView, isPrivate: win.isPrivate, to: &result)
+				}
+			}
+		}
+		return result
+	}
+
 	func registerPrivateWindow(host: any ExtensionBrowserHost, sourceProfileID: UUID, privateProfileID: UUID, controller: WKWebExtensionController) {
 		guard privateWindow(for: privateProfileID) == nil else { return }
 		let adapter = MosaicExtensionWindowAdapter(profileID: sourceProfileID, hostProfileID: privateProfileID, kind: .normal, isPrivate: true, host: host) { [weak self] in
@@ -392,9 +422,13 @@ final class ExtensionWindowRegistry {
 		controller(for: profileID)?.didChangeTabProperties(properties, for: tab)
 	}
 
-	func openWindows(for profileID: UUID, includePrivate: Bool) -> [any WKWebExtensionWindow] {
+	private func windowAdapters(for profileID: UUID, includePrivate: Bool) -> [MosaicExtensionWindowAdapter] {
 		(browserHost != nil ? [windowAdapter(for: profileID)] : [])
 			+ windows.filter { $0.profileID == profileID && ($0.kind == .popup || $0.isPrivate) && (includePrivate || !$0.isPrivate) }
+	}
+
+	func openWindows(for profileID: UUID, includePrivate: Bool) -> [any WKWebExtensionWindow] {
+		windowAdapters(for: profileID, includePrivate: includePrivate)
 	}
 
 	func focusedWindow(for profileID: UUID, includePrivate: Bool) -> (any WKWebExtensionWindow)? {

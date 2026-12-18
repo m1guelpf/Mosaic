@@ -28,7 +28,7 @@ extension LiveSuite {
 
 				let record = try await manager.installFromChromeWebStore(chromeID, profileID: profileID)
 				#expect(record.name == "Mosaic Live Test" && record.version == "1.0.0" && record.chromeID == chromeID && record.isEnabled)
-				#expect(manager.toolbarItems(for: profileID, activeTabID: nil).first?.presentsPopup == true)
+				#expect(manager.toolbarItems(for: profileID, activeTabID: nil).first?.label == "Mosaic Test Action")
 
 				await manager.setEnabled(record.id, isEnabled: false)
 				#expect(manager.toolbarItems(for: profileID, activeTabID: nil).isEmpty)
@@ -360,6 +360,141 @@ extension LiveSuite {
 				#expect(await pool.hibernateTab(coldTab.id, captureSnapshot: false))
 				#expect(controller.extensionTabIDs(for: profileID) == [liveTab.id])
 				#expect(controller.extensionTabIndex(of: liveTab.id, for: profileID) == 0)
+			}
+		}
+
+		@Test func `Site-specific extensions defer on startup, load on matching navigation with document_start injection, and idle-unload cleanly`() async throws {
+			let server = try await LoopbackHTTPServer.start { req in
+				LoopbackHTTPServer.response(body: "<!doctype html><html><head><title>Lazy \(req.path)</title></head><body>ok</body></html>")
+			}
+			defer { server.stop() }
+
+			try await withTempDirectory("mosaic-ext-lazy-site") { tempRoot in
+				let profileID = try await ExtensionHarness.seededProfileID()
+				let globalDir = tempRoot.appending(path: "srcGlobal", directoryHint: .isDirectory)
+				let loopbackDir = tempRoot.appending(path: "srcLoopback", directoryHint: .isDirectory)
+				let otherSiteDir = tempRoot.appending(path: "srcOtherSite", directoryHint: .isDirectory)
+				let menuSiteDir = tempRoot.appending(path: "srcMenusSite", directoryHint: .isDirectory)
+
+				try ExtensionHarness.writeFiles([
+					"manifest.json": """
+					{
+					  "manifest_version": 3, "name": "Global Ext", "version": "1.0", "description": "global",
+					  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["g.js"], "run_at": "document_start" }]
+					}
+					""",
+					"g.js": "document.documentElement.dataset.globalLoaded = '1';",
+				], to: globalDir)
+
+				// Mirrors vidIQ-style extension: broad host_permissions but strictly site-specific content_scripts and no global hooks.
+				try ExtensionHarness.writeFiles([
+					"manifest.json": """
+					{
+					  "manifest_version": 3, "name": "Loopback Site Ext", "version": "1.0", "description": "site-specific",
+					  "host_permissions": ["<all_urls>"],
+					  "action": { "default_title": "Loopback Action", "default_popup": "popup.html" },
+					  "content_scripts": [{ "matches": ["http://127.0.0.1/*"], "js": ["c.js"], "run_at": "document_start" }]
+					}
+					""",
+					"c.js": "document.documentElement.dataset.lazyStart = document.readyState;",
+					"popup.html": "<!doctype html><html><body>Popup</body></html>",
+				], to: loopbackDir)
+
+				try ExtensionHarness.writeFiles([
+					"manifest.json": """
+					{
+					  "manifest_version": 3, "name": "Other Site Ext", "version": "1.0", "description": "other-site",
+					  "action": { "default_title": "Other Action" },
+					  "content_scripts": [{ "matches": ["https://other.example/*"], "js": ["o.js"], "run_at": "document_idle" }]
+					}
+					""",
+					"o.js": "document.documentElement.dataset.otherLoaded = '1';",
+				], to: otherSiteDir)
+
+				try ExtensionHarness.writeFiles([
+					"manifest.json": """
+					{
+					  "manifest_version": 3, "name": "Menu Site Ext", "version": "1.0", "description": "uses contextMenus",
+					  "permissions": ["contextMenus"],
+					  "content_scripts": [{ "matches": ["https://menus.example/*"], "js": ["m.js"] }]
+					}
+					""",
+					"m.js": "document.documentElement.dataset.menuLoaded = '1';",
+				], to: menuSiteDir)
+
+				let storage = tempRoot.appending(path: "storage", directoryHint: .isDirectory)
+				let seeder = ExtensionManager(storageRoot: storage, notifications: TestNotificationClient())
+				seeder.dataStoreProvider = { _ in .nonPersistent() }
+				let globalRec = try await seeder.installUnpacked(from: globalDir, profileID: profileID)
+				let loopbackRec = try await seeder.installUnpacked(from: loopbackDir, profileID: profileID)
+				let otherRec = try await seeder.installUnpacked(from: otherSiteDir, profileID: profileID)
+				let menuRec = try await seeder.installUnpacked(from: menuSiteDir, profileID: profileID)
+				seeder.stop()
+
+				let dataStore = WKWebsiteDataStore.nonPersistent()
+				let tabID = UUID()
+				let host = TestExtensionTabHost(profileID: profileID, tabID: tabID)
+				let manager = ExtensionManager(storageRoot: storage, notifications: TestNotificationClient())
+				manager.dataStoreProvider = { _ in dataStore }
+				manager.browserHost = host
+				defer { manager.stop() }
+
+				let runtime = MosaicEngineRuntime()
+				runtime.extensionManager = manager
+
+				let isLoaded: (UUID) -> Bool = { id in
+					manager.controller(for: profileID).extensionContexts.contains { $0.uniqueIdentifier == id.uuidString }
+				}
+
+				// Cold startup: global and contextMenus extensions load eagerly; pure site-specific extensions stay unloaded yet visible in toolbar.
+				await manager.ensureStarted(profileID: profileID)
+				#expect(isLoaded(globalRec.id) && isLoaded(menuRec.id))
+				#expect(!isLoaded(loopbackRec.id) && !isLoaded(otherRec.id))
+
+				let toolbarBefore = manager.toolbarItems(for: profileID, activeTabID: nil)
+				let loopbackItem = try #require(toolbarBefore.first { $0.id == loopbackRec.id })
+				#expect(loopbackItem.label == "Loopback Action")
+
+				// Navigating to 127.0.0.1 triggers lazy loading inside decidePolicyForNavigationAction and injects document_start on the very first load.
+				let cfg = WKWebViewConfiguration()
+				cfg.websiteDataStore = dataStore
+				manager.attach(to: cfg, profileID: profileID, isPrivate: false)
+				let webView = MosaicWebView(frame: NSRect(x: 0, y: 0, width: 320, height: 240), configuration: cfg)
+				host.webViews[tabID] = webView
+				let delegate = MosaicWebViewDelegate(webView: webView, profileID: profileID, isPrivate: false, runtime: runtime)
+				defer { delegate.detach(closing: true) }
+
+				let matchURL = server.url("/first")
+				webView.loadNavigableURL(matchURL)
+				await webView.waitUntilLoaded(timeout: .seconds(5))
+
+				#expect(isLoaded(loopbackRec.id))
+				#expect(!isLoaded(otherRec.id))
+				#expect(try await webView.js("document.documentElement.dataset.globalLoaded") as String? == "1")
+				#expect(try await webView.js("document.documentElement.dataset.lazyStart") as String? == "loading")
+
+				// While the matching tab is live, idle sweep keeps the extension loaded.
+				#expect(manager.unloadIdleLazyExtensions(idleTimeoutOverride: 0) == 0)
+				#expect(isLoaded(loopbackRec.id))
+
+				// Once no matching tab remains, idle sweep unloads the site-specific extension while keeping global loaded and toolbar intact.
+				host.tabIDs = []
+				#expect(manager.unloadIdleLazyExtensions(idleTimeoutOverride: 0) == 1)
+				#expect(!isLoaded(loopbackRec.id))
+				#expect(isLoaded(globalRec.id))
+				#expect(manager.toolbarItems(for: profileID, activeTabID: nil).contains { $0.id == loopbackRec.id })
+
+				// Re-enabling a lazy extension with no matching tab keeps it deferred.
+				await manager.setEnabled(otherRec.id, isEnabled: false)
+				await manager.setEnabled(otherRec.id, isEnabled: true)
+				#expect(!isLoaded(otherRec.id))
+
+				// Revisiting a matching URL reloads and injects cleanly again.
+				host.tabIDs = [tabID]
+				webView.loadNavigableURL(server.url("/second"))
+				await webView.waitUntilLoaded(timeout: .seconds(5))
+				#expect(isLoaded(loopbackRec.id))
+				#expect(try await webView.js("document.documentElement.dataset.lazyStart") as String? == "loading")
 			}
 		}
 	}

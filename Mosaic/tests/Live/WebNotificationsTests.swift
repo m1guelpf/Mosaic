@@ -11,7 +11,7 @@ extension LiveSuite {
 	struct WebNotificationsTests {
 		private static let originURL = URL(string: "https://notify.example.com/")!
 
-		private func makeEnvironment(isPrivate: Bool = false) throws -> (
+		private func makeEnvironment(isPrivate: Bool = false, initialPermission: SitePermissionState? = nil) throws -> (
 			store: BrowserStore,
 			profileA: UUID,
 			profileB: UUID,
@@ -22,12 +22,15 @@ extension LiveSuite {
 			let store = BrowserStore()
 			let profileA = try #require(store.profiles.first?.id)
 			let profileB = store.createProfile(name: "Work").id
+			if let initialPermission {
+				store.setSitePermission(.notifications, to: initialPermission, for: "notify.example.com", profileID: profileA)
+			}
 			let notifications = TestNotificationClient()
 			let manager = WebNotificationManager(store: store, notifications: notifications)
 			let runtime = MosaicEngineRuntime()
 			runtime.notificationManager = manager
-			let config = runtime.makeConfiguration(profileID: profileA, isPrivate: isPrivate, url: Self.originURL)
-			let webView = MosaicWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300), configuration: config)
+			let webView = runtime.makeWebView(profileID: profileA, isPrivate: isPrivate, url: Self.originURL)
+			webView.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
 			return (store, profileA, profileB, notifications, manager, webView)
 		}
 
@@ -40,6 +43,8 @@ extension LiveSuite {
 
 			let gate = TestGate()
 			var promptCount = 0
+			var broadcastEvents: [(SitePermissionState, String, UUID)] = []
+			env.manager.onPermissionChanged = { broadcastEvents.append(($0, $1, $2)) }
 			env.manager.permissionPromptHandler = { _ in
 				promptCount += 1
 				await gate.waitAndPass()
@@ -48,6 +53,15 @@ extension LiveSuite {
 
 			try await env.webView.loadHTMLAndWait("<!doctype html><html><body>hi</body></html>", baseURL: Self.originURL)
 			#expect(try await env.webView.js("Notification.permission") as String? == "default")
+			// Calling new Notification() under 'default' fails locally without delivering.
+			let defaultErrored: Bool? = try await env.webView.asyncJS("""
+			return await new Promise(resolve => {
+			  const n = new Notification('Blocked');
+			  n.onerror = () => resolve(true);
+			  n.onshow = () => resolve(false);
+			});
+			""")
+			#expect(defaultErrored == true && env.notifications.deliveries.isEmpty)
 
 			let resultTask = Task { @MainActor in
 				try await env.webView.asyncJS("""
@@ -77,22 +91,23 @@ extension LiveSuite {
 			#expect(result["current"] as? String == "granted")
 			expectNoDifference(result["events"] as? [String], ["perm:granted"])
 			#expect(promptCount == 1 && env.notifications.authRequestCount == 1)
+			#expect(broadcastEvents.count == 1 && broadcastEvents[0].0 == .granted && broadcastEvents[0].1 == "notify.example.com" && broadcastEvents[0].2 == env.profileA)
 			#expect(env.store.sitePermission(.notifications, for: "notify.example.com", profileID: env.profileA) == .granted)
 			#expect(env.store.sitePermission(.notifications, for: "notify.example.com", profileID: env.profileB) == .default)
 		}
 
 		@Test func `Live notifications support tag replacement, click focus, and programmatic close`() async throws {
-			let env = try makeEnvironment()
+			let env = try makeEnvironment(initialPermission: .granted)
 			defer {
 				env.webView.closeImmediately()
 				Task { try? await WKWebsiteDataStore.remove(forIdentifier: env.profileA) }
 			}
 
-			env.store.setSitePermission(.notifications, to: .granted, for: "notify.example.com", profileID: env.profileA)
 			var focusedWebView: WKWebView?
 			env.manager.onFocusWebView = { focusedWebView = $0 }
 
 			try await env.webView.loadHTMLAndWait("<!doctype html><html><body>hi</body></html>", baseURL: Self.originURL)
+			#expect(try await env.webView.js("Notification.permission") as String? == "granted")
 
 			let shownEvents: [String]? = try await env.webView.asyncJS("""
 			window.__events = [];

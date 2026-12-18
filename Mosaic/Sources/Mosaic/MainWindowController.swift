@@ -308,6 +308,12 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		allWebDelegates.forEach { $0.syncContentRuleLists(force: force) }
 	}
 
+	func syncNotificationPermission(_ permission: SitePermissionState, for host: String, profileID: UUID) {
+		for d in allWebDelegates where d.profileID == profileID && d.webView.url.flatMap(WebNotificationManager.eligibleHost) == host {
+			WebNotificationManager.syncPermission(permission, for: host, on: d.webView, live: true)
+		}
+	}
+
 	func present(launchCeremony ceremony: LaunchCeremony) {
 		guard !isPrivate, ceremony != .none else {
 			present()
@@ -681,8 +687,8 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	func loadURL(_ url: URL, in tabID: UUID, ensureLoaded: Bool = false) {
 		if let session = pool.session(for: tabID) {
 			let webView = session.webView
-			let current = webView.url ?? store.tabs[id: tabID].flatMap { URL(string: $0.url) }
-			let needsSwap = (current?.isWebExtension == true || url.isWebExtension) && current?.isSameWebExtensionOrigin(as: url) != true
+			let needsSwap = (webView.extensionBaseURL != nil || url.isWebExtension)
+				&& webView.extensionBaseURL?.isSameWebExtensionOrigin(as: url) != true
 			if !needsSwap {
 				session.activationTask?.cancel()
 				session.activationTask = nil
@@ -999,9 +1005,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		if kind == .notifications {
 			guard !isPrivate, let host = WebNotificationManager.eligibleHost(for: site.url) else { return }
 			store.setSitePermission(.notifications, to: next, for: host, profileID: site.profileID)
-			for d in allWebDelegates where d.profileID == site.profileID && d.webView.url.flatMap(WebNotificationManager.eligibleHost) == host {
-				WebNotificationManager.pushPermission(next, to: d.webView)
-			}
+			syncNotificationPermission(next, for: host, profileID: site.profileID)
 			return
 		}
 		store.setSitePermission(kind, to: next, for: site.host, profileID: site.profileID)
@@ -1091,7 +1095,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 				source: (sourceTabID, sourceFrameID), configuration: configuration
 			)?.session.webView
 		}
-		if let resolved = extensionManager?.resolveExtensionNavigationURL(url, profileID: profileID) {
+		if !isPrivate, let resolved = extensionManager?.resolveExtensionNavigationURL(url, profileID: profileID) {
 			openTab(url: resolved, select: true, source: (sourceTabID, sourceFrameID))
 			return nil
 		}

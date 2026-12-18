@@ -26,6 +26,7 @@ extern Boolean _CFHostIsDomainTopLevel(CFStringRef domain);
 - (instancetype)initNonPersistentConfiguration;
 - (instancetype)initWithIdentifier:(NSUUID *)identifier;
 @property (nonatomic) BOOL networkCacheSpeculativeValidationEnabled;
+@property (nonatomic) BOOL fastServerTrustEvaluationEnabled;
 @end
 
 @interface _WKFeature : NSObject
@@ -200,6 +201,7 @@ WKWebsiteDataStore *MosaicCreateTunedDataStore(NSUUID * _Nullable profileID, BOO
         ? [[_WKWebsiteDataStoreConfiguration alloc] initNonPersistentConfiguration]
         : [[_WKWebsiteDataStoreConfiguration alloc] initWithIdentifier:profileID];
     cfg.networkCacheSpeculativeValidationEnabled = YES;
+    cfg.fastServerTrustEvaluationEnabled = YES;
     return [WKWebsiteDataStore _storeWithConfiguration:cfg];
 }
 

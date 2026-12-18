@@ -275,7 +275,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	func syncContentRuleLists(for host: String? = nil, force: Bool = false) {
-		if webView.url?.isWebExtension == true {
+		if webView.extensionBaseURL != nil || webView.url?.isWebExtension == true {
 			return
 		}
 		let resolvedHost = host ?? webView.url?.host(percentEncoded: false) ?? ""
@@ -401,6 +401,8 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 			}
 		} else if !resumed, webView.webProcessPID > 0 {
 			webView.reload()
+		} else if resumed, !isPrivate, let host = webView.url.flatMap(WebNotificationManager.eligibleHost(for:)) {
+			runtime.notificationManager?.syncPermission(for: host, profileID: profileID, on: webView, live: true)
 		}
 	}
 
@@ -627,6 +629,12 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 				}
 				syncContentRuleLists(for: host)
 			}
+			if !isPrivate, let eligibleHost = url.flatMap(WebNotificationManager.eligibleHost(for:)) {
+				runtime.notificationManager?.syncPermission(for: eligibleHost, profileID: profileID, on: self.webView)
+			}
+		}
+		if let url = navigationAction.request.url, url.isHTTPOrHTTPS {
+			await runtime.extensionManager?.ensureExtensionsLoaded(for: url, profileID: profileID, isPrivate: isPrivate)
 		}
 		return .allow
 	}
@@ -669,9 +677,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
 		let space = challenge.protectionSpace
 		if space.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = space.serverTrust {
-			if let leafSHA256 = CertTrust.leafSHA256(of: trust),
-			   runtime.isCertificateExceptionAllowed(profileID: profileID, host: space.host, leafSHA256: leafSHA256)
-			{
+			if runtime.isCertificateExceptionAllowed(profileID: profileID, host: space.host, leafSHA256: { CertTrust.leafSHA256(of: trust) }) {
 				return (.useCredential, URLCredential(trust: trust))
 			}
 			let targetHost = self.webView.pendingMainFrameURL?.host(percentEncoded: false) ?? webView.url?.host(percentEncoded: false)

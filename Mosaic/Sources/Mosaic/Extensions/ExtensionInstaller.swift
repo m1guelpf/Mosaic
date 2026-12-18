@@ -25,7 +25,6 @@ struct ExtensionToolbarItem: Identifiable {
 	let label: String
 	let badgeText: String
 	let icon: NSImage?
-	let presentsPopup: Bool
 	let hasSidebar: Bool
 	let hasOptionsPage: Bool
 	let isPinned: Bool
@@ -114,6 +113,13 @@ struct ExtensionDetails {
 	let siteAccessPolicy: ExtensionSiteAccessPolicy
 }
 
+extension InstalledExtension {
+	func matchesHost(_ host: String?) -> Bool {
+		guard let host else { return false }
+		return chromeID?.lowercased() == host || id.uuidString.lowercased() == host
+	}
+}
+
 enum ExtensionInstaller {
 	static let defaultDownload: ExtensionManager.CRXDownloader = { url in
 		guard case let .data(data, _) = try await HTTPSFetcher.fetch(url: url, timeout: 45, maxBytes: ChromeWebStore.maxCRXDownloadBytes) else {
@@ -195,6 +201,44 @@ enum ExtensionInstaller {
 		guard let ext else { return ([], false) }
 		let patterns = minimalGrantMatchPatterns(from: ext.allRequestedMatchPatterns)
 		return (patterns, patterns.contains { $0.matchesAllURLs || $0.matchesAllHosts })
+	}
+
+	private static let eagerPermissions: Set<String> = [
+		"alarms", "contextMenus", "menus", "downloads", "webRequestAuthProvider",
+		"declarativeNetRequest", "declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback",
+	]
+
+	/// Collapsed site match patterns on which an extension can load lazily, or `nil` if it needs eager startup.
+	@MainActor
+	static func lazyActivationPatterns(
+		for ext: WKWebExtension,
+		record: InstalledExtension,
+		requested: (patterns: [WKWebExtension.MatchPattern], allSites: Bool)? = nil
+	) -> [WKWebExtension.MatchPattern]? {
+		let manifest = ext.manifest
+		let declaredPermissions = Set(record.manifestMeta.requiredPermissions)
+			.union(record.manifestMeta.compatPermissions)
+			.union(ext.requestedPermissions.map(\.rawValue))
+		guard let scripts = manifest["content_scripts"] as? [[String: Any]], !scripts.isEmpty,
+		      !ext.hasPersistentBackgroundContent, !ext.hasContentModificationRules,
+		      manifest["chrome_url_overrides"] == nil,
+		      manifest["commands"] == nil, manifest["externally_connectable"] == nil,
+		      declaredPermissions.isDisjoint(with: eagerPermissions) else { return nil }
+
+		var csPatterns: Set<WKWebExtension.MatchPattern> = []
+		for raw in scripts.flatMap({ $0["matches"] as? [String] ?? [] }) {
+			guard let p = try? WKWebExtension.MatchPattern(string: ManifestNormalizer.normalizeHostPermissionPattern(raw)),
+			      !p.matchesAllURLs, !p.matchesAllHosts else { return nil }
+			csPatterns.insert(p)
+		}
+		guard !csPatterns.isEmpty else { return nil }
+
+		let (requestedPatterns, allSites) = requested ?? requestedSitePatterns(for: ext)
+		if allSites {
+			guard !ext.requestedPermissions.contains(.webRequest), !ext.requestedPermissions.contains(.webNavigation) else { return nil }
+			return minimalGrantMatchPatterns(from: csPatterns)
+		}
+		return minimalGrantMatchPatterns(from: csPatterns.union(requestedPatterns))
 	}
 
 	@MainActor
