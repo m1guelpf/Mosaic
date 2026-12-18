@@ -103,8 +103,10 @@ extension LiveSuite {
 					let session = pool.ensureSession(tabID: tab.id, profileID: tab.profileID, url: nil)
 					session.webView.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
 					hostWindow.contentView?.addSubview(session.webView)
-					session.webView.loadHTMLString("<html><body style='margin:0;background:\(color);color:#fff;font:48px sans-serif'>\(tab.title)</body></html>", baseURL: URL(string: tab.url))
-					#expect(await eventually { !session.webView.isLoading && session.webView.url != nil })
+					try await session.webView.loadHTMLAndWait(
+						"<html><body style='margin:0;background:\(color);color:#fff;font:48px sans-serif'>\(tab.title)</body></html>",
+						baseURL: try #require(URL(string: tab.url))
+					)
 					#expect(await pool.captureSnapshot(for: tab.id) != nil)
 					session.webView.removeFromSuperview()
 					pool.markWarm(tab.id)

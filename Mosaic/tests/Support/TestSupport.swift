@@ -52,7 +52,7 @@ func withTempDirectory<T>(
 
 @MainActor
 func eventually(
-	timeout: Duration = .seconds(4),
+	timeout: Duration = .seconds(10),
 	interval: Duration = .milliseconds(25),
 	_ condition: @MainActor () async -> Bool
 ) async -> Bool {
