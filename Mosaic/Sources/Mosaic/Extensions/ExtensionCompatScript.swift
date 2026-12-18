@@ -6,6 +6,7 @@ enum ExtensionCompatScript: Sendable {
 	static let internalPortID = "mosaic-internal-compat"
 	static let compatFilename = "_mosaic_compat.js"
 	static let bootstrapFilename = "_mosaic_sw_bootstrap.js"
+	static let suppressInstallCap = "suppressInstall"
 
 	private static let body = loadResource("extension-compat")
 
@@ -27,9 +28,10 @@ enum ExtensionCompatScript: Sendable {
 		forMainFrameOnly: false
 	)
 
-	static func makeScript(permissions: Set<String>) -> String {
-		let capsJSON = encodeJSON(Dictionary(uniqueKeysWithValues: permissions.map { ($0, true) }))
-		return "(() => {\n  const CAPS = \(capsJSON);\n  const PORT_ID = \(internalPortID.jsonEncoded);\n\(body)})();\n"
+	static func makeScript(permissions: Set<String>, suppressInstall: Bool = false) -> String {
+		var caps = Dictionary(uniqueKeysWithValues: permissions.map { ($0, true) })
+		if suppressInstall { caps[suppressInstallCap] = true }
+		return "(() => {\n  const CAPS = \(encodeJSON(caps));\n  const PORT_ID = \(internalPortID.jsonEncoded);\n\(body)})();\n"
 	}
 
 	@MainActor
@@ -44,8 +46,8 @@ enum ExtensionCompatScript: Sendable {
 		)
 	}
 
-	static func writeCompatScript(in directoryURL: URL, permissions: Set<String>) throws {
-		let script = makeScript(permissions: permissions)
+	static func writeCompatScript(in directoryURL: URL, permissions: Set<String>, suppressInstall: Bool = false) throws {
+		let script = makeScript(permissions: permissions, suppressInstall: suppressInstall)
 		let stamp = "// mosaic-compat-sha256: \(SHA256.hash(data: Data(script.utf8)).hexString)\n"
 		let stampData = Data(stamp.utf8)
 		let url = directoryURL.appending(path: compatFilename, directoryHint: .notDirectory)

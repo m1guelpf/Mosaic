@@ -497,5 +497,104 @@ extension LiveSuite {
 				#expect(try await webView.js("document.documentElement.dataset.lazyStart") as String? == "loading")
 			}
 		}
+
+		@Test func `Lazy wake-ups and reloads suppress spurious onInstalled(install) while genuine fresh installs still fire once`() async throws {
+			try await withTempDirectory("mosaic-ext-oninstalled") { tempRoot in
+				func writeFixture(_ name: String, tag: String, domain: String, backgroundJSON: String, extra: [String: String] = [:]) throws -> URL {
+					let dir = tempRoot.appending(path: name, directoryHint: .isDirectory)
+					var files: [String: String] = [
+						"manifest.json": """
+						{
+						  "manifest_version": 3, "name": "\(name)", "version": "1.0.0", "description": "test",
+						  "permissions": ["tabs"],
+						  "background": \(backgroundJSON),
+						  "content_scripts": [{ "matches": ["https://\(domain)/*"], "js": ["c.js"] }]
+						}
+						""",
+						"c.js": "// content\n",
+						"bg.js": """
+						chrome.runtime.onInstalled.addListener((d) => {
+						  chrome.tabs.create({ url: 'https://events.example/\(tag)-installed-' + d.reason });
+						});
+						chrome.tabs.create({ url: 'https://events.example/\(tag)-boot' });
+						""",
+					]
+					files.merge(extra) { _, new in new }
+					try ExtensionHarness.writeFiles(files, to: dir)
+					return dir
+				}
+
+				let profileID = try await ExtensionHarness.seededProfileID()
+				let swDir = try writeFixture("LazySW", tag: "sw", domain: "sw.example", backgroundJSON: #"{"service_worker":"bg.js"}"#)
+				let pageDir = try writeFixture(
+					"LazyPage", tag: "page", domain: "page.example",
+					backgroundJSON: #"{"page":"bg.html","persistent":false}"#,
+					extra: ["bg.html": "<!doctype html><script src='bg.js'></script>"]
+				)
+				let freshDir = try writeFixture("FreshSW", tag: "fresh", domain: "fresh.example", backgroundJSON: #"{"service_worker":"bg.js"}"#)
+
+				let storage = tempRoot.appending(path: "storage", directoryHint: .isDirectory)
+				let seeder = ExtensionManager(storageRoot: storage, notifications: TestNotificationClient())
+				seeder.dataStoreProvider = { _ in .nonPersistent() }
+				_ = try await seeder.installUnpacked(from: swDir, profileID: profileID)
+				_ = try await seeder.installUnpacked(from: pageDir, profileID: profileID)
+				seeder.stop()
+
+				let tabID = UUID()
+				let host = TestExtensionTabHost(profileID: profileID, tabID: tabID)
+				host.tabIDs = []
+				var openedURLs: [String] = []
+				host.onOpenTab = { url, _ in
+					if let url { openedURLs.append(url.absoluteString) }
+					return UUID()
+				}
+
+				let manager = ExtensionManager(storageRoot: storage, notifications: TestNotificationClient())
+				manager.dataStoreProvider = { _ in .nonPersistent() }
+				manager.browserHost = host
+				defer { manager.stop() }
+
+				// Create controller and let it age past WebKit's 5-second startup window so load() triggers onInstalled(install).
+				_ = manager.controller(for: profileID)
+				await manager.ensureStarted(profileID: profileID)
+				#expect(manager.controller(for: profileID).extensionContexts.isEmpty)
+				try await Task.sleep(for: .milliseconds(5300))
+
+				// 1. Waking an already-installed lazy MV3 service worker must NOT fire onInstalled(install).
+				let swURL = URL(string: "https://sw.example/watch")!
+				await manager.ensureExtensionsLoaded(for: swURL, profileID: profileID, isPrivate: false)
+				#expect(await eventually(timeout: .seconds(10)) { openedURLs.contains("https://events.example/sw-boot") })
+				try await Task.sleep(for: .milliseconds(300))
+				#expect(!openedURLs.contains("https://events.example/sw-installed-install"))
+
+				// 2. Idle-unloading and waking it again must still NOT fire onInstalled(install).
+				#expect(manager.unloadIdleLazyExtensions(idleTimeoutOverride: 0) == 1)
+				await manager.ensureExtensionsLoaded(for: swURL, profileID: profileID, isPrivate: false)
+				#expect(await eventually(timeout: .seconds(10)) { openedURLs.filter { $0 == "https://events.example/sw-boot" }.count == 2 })
+				try await Task.sleep(for: .milliseconds(300))
+				#expect(!openedURLs.contains("https://events.example/sw-installed-install"))
+
+				// 3. Waking an already-installed lazy background.page extension (without compat perms) must NOT fire onInstalled(install).
+				await manager.ensureExtensionsLoaded(for: URL(string: "https://page.example/home")!, profileID: profileID, isPrivate: false)
+				#expect(await eventually(timeout: .seconds(10)) { openedURLs.contains("https://events.example/page-boot") })
+				try await Task.sleep(for: .milliseconds(300))
+				#expect(!openedURLs.contains("https://events.example/page-installed-install"))
+				#expect(manager.unloadIdleLazyExtensions(idleTimeoutOverride: 0) == 2)
+
+				// 4. Genuine fresh install on the exact same aged controller MUST fire onInstalled(install) once,
+				// stay exempt from idle-unload during its install session, and not re-fire after disable/re-enable.
+				let freshRec = try await manager.installUnpacked(from: freshDir, profileID: profileID)
+				#expect(await eventually(timeout: .seconds(10)) { openedURLs.contains("https://events.example/fresh-installed-install") })
+				#expect(manager.unloadIdleLazyExtensions(idleTimeoutOverride: 0) == 0)
+
+				host.tabIDs = [tabID]
+				host.urls[tabID] = URL(string: "https://fresh.example/app")!
+				await manager.setEnabled(freshRec.id, isEnabled: false)
+				await manager.setEnabled(freshRec.id, isEnabled: true)
+				#expect(await eventually(timeout: .seconds(10)) { openedURLs.filter { $0 == "https://events.example/fresh-boot" }.count == 2 })
+				try await Task.sleep(for: .milliseconds(300))
+				#expect(openedURLs.filter { $0 == "https://events.example/fresh-installed-install" }.count == 1)
+			}
+		}
 	}
 }

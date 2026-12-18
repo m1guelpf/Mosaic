@@ -252,6 +252,81 @@ extension LiveSuite {
 			}
 		}
 
+		@Test func `Mosaic Lite updates URL bar host across cross-host links, target blank, redirects, back, and palette`() async throws {
+			let portBox = OSAllocatedUnfairLock(initialState: UInt16(0))
+			let server = try await LoopbackHTTPServer.start { req in
+				let port = portBox.withLock { $0 }
+				switch req.path {
+					case "/start":
+						return LoopbackHTTPServer.response(body: """
+						<!doctype html><html><body>
+						<a id="cross" href="http://localhost:\(port)/other">Other</a>
+						</body></html>
+						""")
+					case "/other":
+						return LoopbackHTTPServer.response(body: """
+						<!doctype html><html><body>
+						<a id="blank" href="http://127.0.0.1:\(port)/from-blank" target="_blank">Blank</a>
+						</body></html>
+						""")
+					case "/from-blank":
+						return LoopbackHTTPServer.response(body: """
+						<!doctype html><html><body>
+						<a id="redir" href="http://127.0.0.1:\(port)/redirect">Redirect</a>
+						</body></html>
+						""")
+					case "/redirect":
+						return LoopbackHTTPServer.response(
+							status: "302 Found",
+							extraHeaders: ["Location: http://localhost:\(port)/redirected"],
+							body: ""
+						)
+					default:
+						return LoopbackHTTPServer.response(body: "<!doctype html><html><body><p>\(req.path)</p></body></html>")
+				}
+			}
+			portBox.withLock { $0 = server.port }
+			defer { server.stop() }
+
+			let store = BrowserStore()
+			try await withMainWindow(store: store) { controller, _, _ in
+				let startURL = server.url("/start")
+				let otherURL = URL(string: "http://localhost:\(server.port)/other")!
+				let fromBlankURL = server.url("/from-blank")
+				let redirectedURL = URL(string: "http://localhost:\(server.port)/redirected")!
+				let paletteURL = server.url("/palette")
+
+				controller.openMosaicLite(url: startURL)
+				let lite = try #require(controller.auxiliaryWindows.last as? MosaicLiteWindowController)
+				#expect(await eventually { lite.webView.url == startURL && !lite.webView.isLoading })
+				#expect(lite.addressBarLabel.hostStringValue == "127.0.0.1")
+
+				_ = try await lite.webView.evaluateJavaScript("document.getElementById('cross').click()")
+				#expect(await eventually { lite.webView.url == otherURL && !lite.webView.isLoading })
+				#expect(lite.addressBarLabel.hostStringValue == "localhost")
+
+				_ = try await lite.webView.evaluateJavaScript("document.getElementById('blank').click()")
+				#expect(await eventually { lite.webView.url == fromBlankURL && !lite.webView.isLoading })
+				#expect(lite.addressBarLabel.hostStringValue == "127.0.0.1")
+
+				_ = try await lite.webView.evaluateJavaScript("document.getElementById('redir').click()")
+				#expect(await eventually { lite.webView.url == redirectedURL && !lite.webView.isLoading })
+				#expect(lite.addressBarLabel.hostStringValue == "localhost")
+
+				lite.webView.goBack()
+				#expect(await eventually { lite.webView.url == fromBlankURL && !lite.webView.isLoading })
+				#expect(lite.addressBarLabel.hostStringValue == "127.0.0.1")
+
+				lite.navigatePaletteURL(otherURL, openInNewTab: false)
+				#expect(await eventually { lite.webView.url == otherURL && !lite.webView.isLoading })
+				#expect(lite.addressBarLabel.hostStringValue == "localhost")
+
+				lite.navigatePaletteURL(paletteURL, openInNewTab: false)
+				#expect(await eventually { lite.webView.url == paletteURL && !lite.webView.isLoading })
+				#expect(lite.addressBarLabel.hostStringValue == "127.0.0.1")
+			}
+		}
+
 		@Test func `Suspending a page right after load skips deferred translation detection, snapshots, and permission pushes`() async throws {
 			let server = try await LoopbackHTTPServer.start { _ in
 				LoopbackHTTPServer.response(body: "<!doctype html><html lang=\"es\"><body><p>Hola mundo, esta es una pagina de prueba para deteccion de idioma.</p></body></html>")

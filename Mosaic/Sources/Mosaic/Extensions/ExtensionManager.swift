@@ -55,6 +55,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		var errorObserver: (any NSObjectProtocol)?
 		var loggedErrors: Set<String> = []
 		var lastActivityAt: Date
+		var isFreshInstall = false
 		let sidebars = NSHashTable<_WKWebExtensionSidebar>.weakObjects()
 	}
 
@@ -333,20 +334,19 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		// Load content-script-heavy extensions first so later-spawning background processes
 		// receive prior scripts/styles in one WebPageCreationParameters IPC instead of individual updates.
 		let sorted = candidates.sorted { Self.injectedContentCount(in: $0.1.manifest) > Self.injectedContentCount(in: $1.1.manifest) }
+		_ = controller(for: profileID)
+		syncCompatUserScripts(for: profileID)
 		var loadedCount = 0
-		var needsCompatSync = false
 		for (record, ext) in sorted {
 			do {
 				runtimeErrors.removeValue(forKey: record.id)
 				try attachWebExtension(ext, for: record, syncCompat: false)
 				loadedCount += 1
-				if record.manifestMeta.needsCompatBridge { needsCompatSync = true }
 			} catch {
 				runtimeErrors[record.id] = error.localizedDescription
 				logger.error("Failed to load extension \(record.name): \(error.localizedDescription)")
 			}
 		}
-		if needsCompatSync { syncCompatUserScripts(for: profileID) }
 		return loadedCount
 	}
 
@@ -455,10 +455,10 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		let idleTimeout = idleTimeoutOverride ?? defaultTimeout
 		let shownPopupID = activePopup?.popover.isShown == true ? activePopup?.extensionID : nil
 		var liveURLsByProfile: [UUID: [(url: URL, isPrivate: Bool)]] = [:]
-		var toUnload: [(id: UUID, profileID: UUID)] = []
+		var toUnload: [UUID] = []
 
 		for record in installed where record.isEnabled {
-			guard let active = runtimes[record.id]?.active,
+			guard let active = runtimes[record.id]?.active, !active.isFreshInstall,
 			      let lazyPatterns = cachedStaticMetadata(for: record.id)?.lazyPatterns else { continue }
 			let liveURLs = liveURLsByProfile[record.profileID] ?? {
 				let urls = windowRegistry.liveURLs(for: record.profileID)
@@ -472,17 +472,14 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 			if stillNeeded {
 				runtimes[record.id]?.active?.lastActivityAt = now
 			} else if now.timeIntervalSince(active.lastActivityAt) >= idleTimeout {
-				toUnload.append((record.id, record.profileID))
+				toUnload.append(record.id)
 			}
 		}
 
 		guard !toUnload.isEmpty else { return 0 }
-		var affectedProfiles: Set<UUID> = []
-		for item in toUnload {
-			unloadFromController(item.id, keepMetadata: true, syncCompat: false)
-			affectedProfiles.insert(item.profileID)
+		for id in toUnload {
+			unloadFromController(id, keepMetadata: true, syncCompat: false)
 		}
-		affectedProfiles.forEach { syncCompatUserScripts(for: $0) }
 		bumpAllRevisions()
 		logger.info("Unloaded \(toUnload.count) idle site-specific extension(s)")
 		return toUnload.count
@@ -528,7 +525,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 			)
 			try await database.write { try InstalledExtension.insert { record }.execute($0) }
 			installed.append(record)
-			try attachWebExtension(webExtension, for: record)
+			try attachWebExtension(webExtension, for: record, isFreshInstall: true)
 			bumpAllRevisions()
 			return record
 		} catch {
@@ -598,8 +595,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	}
 
 	func uninstall(_ extensionID: UUID) async {
-		purgeExtension(id: extensionID, folderName: installed[id: extensionID]?.folderName)
-		installed.remove(id: extensionID)
+		let folderName = installed.remove(id: extensionID)?.folderName
+		purgeExtension(id: extensionID, folderName: folderName)
 		withErrorReporting { try database.write { try InstalledExtension.find(extensionID).delete().execute($0) } }
 		bumpAllRevisions()
 	}
@@ -820,40 +817,42 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	private static func loadExtensionBundle(for record: InstalledExtension, at dirURL: URL) async throws -> WKWebExtension {
 		if record.manifestMeta.needsCompatBridge {
 			let perms = Set(record.manifestMeta.compatPermissions)
-			await Task.detached(priority: .utility) { try? ExtensionCompatScript.writeCompatScript(in: dirURL, permissions: perms) }.value
+			await Task.detached(priority: .utility) {
+				try? ExtensionCompatScript.writeCompatScript(in: dirURL, permissions: perms, suppressInstall: true)
+			}.value
 		}
 		return try await WKWebExtension(resourceBaseURL: dirURL)
 	}
 
 	private static let registerExtensionScheme: Void = { WKWebExtension.MatchPattern.registerCustomURLScheme(URL.webExtensionScheme) }()
 
-	private static func preferredBaseURL(for record: InstalledExtension, in controller: WKWebExtensionController) -> URL? {
+	private func baseURL(for record: InstalledExtension) -> URL? {
 		if let rawID = record.chromeID?.lowercased(), ChromeWebStore.isValidExtensionID(rawID),
 		   let chromeURL = URL(string: "\(URL.webExtensionScheme)://\(rawID)/"),
-		   !controller.extensionContexts.contains(where: { $0.baseURL == chromeURL })
+		   installed.first(where: { $0.profileID == record.profileID && $0.isEnabled && $0.chromeID?.lowercased() == rawID })?.id == record.id,
+		   !(profiles[record.profileID]?.controller?.extensionContexts.contains(where: { $0.baseURL == chromeURL && $0.uniqueIdentifier != record.id.uuidString }) ?? false)
 		{
 			return chromeURL
 		}
 		return URL(string: "\(URL.webExtensionScheme)://\(record.id.uuidString.lowercased())/")
 	}
 
-	private func attachWebExtension(_ ext: WKWebExtension, for record: InstalledExtension, syncCompat: Bool = true) throws {
+	private func attachWebExtension(_ ext: WKWebExtension, for record: InstalledExtension, syncCompat: Bool = true, isFreshInstall: Bool = false) throws {
 		let ctrl = controller(for: record.profileID)
 		let ctx = WKWebExtensionContext(for: ext)
 		ctx.uniqueIdentifier = record.id.uuidString
-		if let baseURL = Self.preferredBaseURL(for: record, in: ctrl) {
-			ctx.baseURL = baseURL
+		if let url = baseURL(for: record) {
+			ctx.baseURL = url
 		}
 		ctx.isInspectable = true
 		ctx.hasAccessToPrivateData = record.allowInPrivate
 		ext.requestedPermissions.forEach { ctx.setPermissionStatus(.grantedExplicitly, for: $0) }
 		applySiteAccessPolicy(siteAccessPolicy(for: record.id), to: ctx)
-		let compatSet = Set(record.manifestMeta.compatPermissions)
 		if record.manifestMeta.needsCompatBridge, let dirURL = extensionDirectory(for: record.folderName) {
-			compatBridge.register(extensionID: record.id, permissions: compatSet, bundleDirectory: dirURL, baseURL: ctx.baseURL, context: ctx)
-			if syncCompat, let host = ctx.baseURL.host(percentEncoded: false) {
-				syncCompatUserScripts(for: record.profileID, extra: (host, compatSet))
-			}
+			compatBridge.register(extensionID: record.id, permissions: Set(record.manifestMeta.compatPermissions), bundleDirectory: dirURL, baseURL: ctx.baseURL, context: ctx)
+		}
+		if syncCompat {
+			syncCompatUserScripts(for: record.profileID, freshInstallID: isFreshInstall ? record.id : nil)
 		}
 		do { try ctrl.load(ctx) }
 		catch {
@@ -865,7 +864,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		}
 		var runtime = runtimes[record.id] ?? ExtensionRuntime()
 		runtime.webExtension = ext
-		runtime.active = ActiveContext(context: ctx, lastActivityAt: now)
+		runtime.active = ActiveContext(context: ctx, lastActivityAt: now, isFreshInstall: isFreshInstall)
 		runtimes[record.id] = runtime
 		windowRegistry.markTabsOpened(browserHost?.extensionTabIDs(for: record.profileID) ?? [])
 		if let store = ctx.webViewConfiguration?.websiteDataStore, store.isPersistent {
@@ -881,16 +880,19 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		}
 	}
 
-	private func syncCompatUserScripts(for profileID: UUID, extra: (host: String, permissions: Set<String>)? = nil) {
+	private func syncCompatUserScripts(for profileID: UUID, freshInstallID: UUID? = nil) {
 		guard let ucc = profiles[profileID]?.controller?.configuration.webViewConfiguration?.userContentController else { return }
 		var capsByHost: [String: Set<String>] = [:]
-		for record in installed where record.profileID == profileID && record.isEnabled && record.manifestMeta.needsCompatBridge {
-			if let host = runtimes[record.id]?.context?.baseURL.host(percentEncoded: false) {
-				capsByHost[host.lowercased()] = Set(record.manifestMeta.compatPermissions)
-			}
-		}
-		if let extra {
-			capsByHost[extra.host.lowercased()] = extra.permissions
+		for record in installed where record.profileID == profileID && record.isEnabled {
+			let isFresh = record.id == freshInstallID || runtimes[record.id]?.active?.isFreshInstall == true
+			let webExt = runtimes[record.id]?.webExtension
+			guard webExt != nil || record.id == freshInstallID else { continue }
+			let suppressInstall = !isFresh && !record.manifestMeta.hasServiceWorker && webExt?.hasBackgroundContent == true
+			guard record.manifestMeta.needsCompatBridge || suppressInstall,
+			      let host = (runtimes[record.id]?.context?.baseURL ?? baseURL(for: record))?.host(percentEncoded: false) else { continue }
+			var caps = Set(record.manifestMeta.compatPermissions)
+			if suppressInstall { caps.insert(ExtensionCompatScript.suppressInstallCap) }
+			capsByHost[host.lowercased()] = caps
 		}
 		guard profiles[profileID]?.lastCompatCaps != capsByHost else { return }
 		profiles[profileID]?.lastCompatCaps = capsByHost
@@ -931,7 +933,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 			activePopup?.popover.close()
 			activePopup = nil
 		}
-		if keepMetadata {
+		if keepMetadata && !active.isFreshInstall {
 			runtime.webExtension = active.context.webExtension
 			runtimes[extensionID] = runtime
 		} else {

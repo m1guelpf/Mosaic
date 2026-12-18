@@ -151,6 +151,11 @@ extension CoreSuite {
 				#expect(!optResult.metadata.usesNativeMessaging && optResult.metadata.hasServiceWorker)
 				expectNoDifference(optResult.metadata.requiredPermissions, ["storage"])
 				expectNoDifference(optResult.metadata.compatPermissions, ["webNavigation"])
+				let freshCompat = try String(contentsOf: optDir.appending(path: ExtensionCompatScript.compatFilename), encoding: .utf8)
+				#expect(!freshCompat.contains("\"suppressInstall\":true"))
+				try ExtensionCompatScript.writeCompatScript(in: optDir, permissions: Set(optResult.metadata.compatPermissions), suppressInstall: true)
+				let reloadedCompat = try String(contentsOf: optDir.appending(path: ExtensionCompatScript.compatFilename), encoding: .utf8)
+				#expect(reloadedCompat.contains("\"suppressInstall\":true"))
 			}
 		}
 

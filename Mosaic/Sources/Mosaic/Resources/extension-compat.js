@@ -351,6 +351,9 @@
   nativePatchers.push(() => {
     for (const ns of targets) {
       if (ns.runtime && !ns.runtime.onUpdateAvailable) patchSubEvent(ns, 'runtime', 'onUpdateAvailable', updateAvailable);
+      // WebKit fires runtime.onInstalled({ reason: 'install' }) whenever load() runs >5s after controller init;
+      // drop spurious wake-up/reload installs while preserving real first installs and version updates.
+      if (CAPS.suppressInstall) wrapEventFilter(ns, 'runtime', 'onInstalled', details => details?.reason !== 'install');
       // WebKit 27 bug: cookies.onChanged invokes listeners with zero arguments (changeInfo === undefined).
       wrapEventFilter(ns, 'cookies', 'onChanged', changeInfo => Boolean(changeInfo?.cookie));
       // Chrome ignores :port in permissions match patterns; WebKit rejects them as invalid patterns.
