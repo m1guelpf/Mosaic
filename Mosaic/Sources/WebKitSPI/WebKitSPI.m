@@ -209,6 +209,16 @@ WKWebsiteDataStore *MosaicCreateTunedDataStore(NSUUID * _Nullable profileID, BOO
     return [WKWebsiteDataStore _storeWithConfiguration:cfg];
 }
 
+WKWebViewConfiguration *MosaicCreateExtensionWebViewConfiguration(WKWebsiteDataStore *dataStore) {
+    WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+    // Set the pool before WebKit copies this configuration for each extension view.
+    configuration.processPool = [WKProcessPool new];
+    configuration.websiteDataStore = dataStore;
+    configuration.userContentController = [WKUserContentController new];
+    configuration.writingToolsBehavior = NSWritingToolsBehaviorNone;
+    return configuration;
+}
+
 void MosaicConfigureWebViewConfiguration(
     WKWebViewConfiguration *configuration, MosaicProcessPool *processPool, _WKVisitedLinkStore * _Nullable visitedLinkStore, NSString * _Nullable processDisplayName
 ) {

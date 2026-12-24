@@ -299,7 +299,6 @@ final class PeekOverlayController: NSViewController {
 			}
 			loadingIndicator.retarget(webView)
 			container.layoutSubtreeIfNeeded()
-			container.window?.focus(webView)
 		}
 	}
 

@@ -10,6 +10,52 @@ extension LiveSuite {
 	@Suite("Extensions: Compat Bridge & Shims")
 	@MainActor
 	struct ExtensionCompatTests {
+		@Test func `Detached getURL loads a resource in the service worker and the content script`() async throws {
+			try await ExtensionHarness.withUnpacked(files: [
+				"manifest.json": """
+				{
+				  "manifest_version": 3, "name": "Resource test", "version": "1", "description": "test",
+				  "background": { "service_worker": "probe.js" },
+				  "permissions": ["notifications"],
+				  "content_scripts": [{ "matches": ["https://probe.invalid/*"], "js": ["probe.js"] }],
+				  "web_accessible_resources": [{ "matches": ["https://probe.invalid/*"], "resources": ["strings.json"] }]
+				}
+				""",
+				"strings.json": #"{"message":"ready"}"#,
+				"probe.js": """
+				async function loadMessage() {
+				  const { getURL } = chrome.runtime;
+				  const url = getURL('strings.json');
+				  if (!url) return 'unresolved';
+				  const response = await fetch(url);
+				  return (await response.json()).message;
+				}
+				loadMessage().then(message => {
+				  if (typeof document === 'undefined') {
+				    chrome.notifications.create('worker', { type: 'basic', title: 'Result', message });
+				  } else {
+				    document.body.textContent = message;
+				  }
+				});
+				""",
+			]) { ext in
+				let worker = try await ext.waitForNotification("worker")
+				#expect(worker.body == "ready")
+
+				let config = WKWebViewConfiguration()
+				config.websiteDataStore = ext.dataStore
+				config.webExtensionController = ext.controller
+				let webView = WKWebView(frame: .zero, configuration: config)
+				try await webView.loadHTMLAndWait("<body></body>", baseURL: URL(string: "https://probe.invalid/")!)
+				var result: String?
+				_ = await eventually {
+					result = try? await webView.js("document.body.textContent")
+					return result?.isEmpty == false
+				}
+				#expect(result == "ready")
+			}
+		}
+
 		@Test func `Service worker notifications create, update, getAll, and round-trip button and click events`() async throws {
 			var capturedNotifications: TestNotificationClient?
 			try await ExtensionHarness.withUnpacked(files: [

@@ -165,9 +165,12 @@ final class SidebarViewController: NSViewController {
 
 	private var activePopover: (popover: NSPopover, kind: ActivePopoverKind)?
 	private var lastSpaceChrome: SpaceChromeKey?
+	private var lastPinnedExtensions: (Profile.ID, Bool, Int?, SpaceTheme)?
 	private var currentPalette: SpacePalette?
+	private var cachedEffectivePalette: (theme: SpaceTheme, palette: SpacePalette)?
 	private var lastAddressURL: String?
 	private var lastRowIndicators: [UUID: TabRowIndicator] = [:]
+	private var lastFaviconRevision = FaviconCache.shared.revision
 	private weak var toolbarWebView: MosaicWebView?
 	private var toolbarObservations: [NSKeyValueObservation] = []
 	private let draftState = SidebarDraftState()
@@ -231,7 +234,13 @@ final class SidebarViewController: NSViewController {
 	}
 
 	var effectivePalette: SpacePalette {
-		SpacePalette(theme: effectiveTheme)
+		let theme = effectiveTheme
+		if let cached = cachedEffectivePalette, cached.theme == theme {
+			return cached.palette
+		}
+		let palette = SpacePalette(theme: theme)
+		cachedEffectivePalette = (theme, palette)
+		return palette
 	}
 
 	func canStepFromNewSpace(delta: Int) -> Bool {
@@ -1106,17 +1115,24 @@ final class SidebarViewController: NSViewController {
 		}
 		observe { [weak self] in
 			guard let self, let space = self.store.activeSpace else { return }
-			_ = (self.store.activeTabID, self.store.activeTab != nil, self.extensionManager?.pinnedActionRevision)
+			let hasActiveTab = self.store.activeTabID != nil
+			let theme = self.effectiveTheme
+			let key = (space.profileID, hasActiveTab, self.extensionManager?.pinnedActionRevision, theme)
+			if let last = self.lastPinnedExtensions, last == key { return }
+			self.lastPinnedExtensions = key
 			let palette = self.effectivePalette
+			let wasHidden = self.pinnedExtensionsBar.isHidden
 			self.pinnedExtensionsBar.update(
 				extensionManager: self.extensionManager, profileID: space.profileID, activeTabID: self.store.activeTabID,
-				isVisible: self.store.activeTab != nil, buttonSize: CGSize(width: 28, height: 28),
+				isVisible: hasActiveTab, buttonSize: CGSize(width: 28, height: 28),
 				hoverFill: palette.pillHoverFill,
 				fallbackTint: palette.primaryText.withAlphaComponent(0.78),
 				onOpenSidebar: { [weak self] in self?.host?.openExtensionSidebar(for: $0) },
 				onTrigger: { [weak self] id, _ in self?.triggerExtension(id, profileID: space.profileID) }
 			)
-			self.updateAddressOverlay()
+			if !wasHidden || !self.pinnedExtensionsBar.isHidden {
+				self.updateAddressOverlay()
+			}
 		}
 		observe { [weak self] in
 			guard let self, let space = self.store.activeSpace else { return }
@@ -1160,8 +1176,9 @@ final class SidebarViewController: NSViewController {
 		}
 		if !store.isPrivate {
 			observe { [weak self] in
-				_ = FaviconCache.shared.revision
-				guard let self else { return }
+				let revision = FaviconCache.shared.revision
+				guard let self, self.lastFaviconRevision != revision else { return }
+				self.lastFaviconRevision = revision
 				self.markInactivePagesDirty(includeActive: self.activeTransition != nil)
 				if self.activeTransition == nil {
 					self.activePage?.refreshVisibleTabCells()
@@ -1171,7 +1188,7 @@ final class SidebarViewController: NSViewController {
 	}
 
 	private func updateAddressOverlay() {
-		let hasActivePage = toolbarWebView != nil || store.activeTab != nil
+		let hasActivePage = toolbarWebView != nil || store.activeTabID != nil
 		let hasURL = (host?.activePageURL ?? store.activeTab.flatMap { URL(string: $0.url) }) != nil
 		let hasExtensions = store.activeProfile.map { !(extensionManager?.activeExtensions(for: $0.id).isEmpty ?? true) } ?? false
 		let hasSite = host.map { $0.activeTargetSite != nil } ?? (store.activeSite != nil)

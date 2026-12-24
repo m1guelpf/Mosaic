@@ -380,10 +380,7 @@ extension LiveSuite {
 			sidebar.view.layoutSubtreeIfNeeded()
 			defer { window.close() }
 
-			func findSpacePage(in view: NSView) -> SpacePageView? {
-				(view as? SpacePageView) ?? view.subviews.lazy.compactMap(findSpacePage(in:)).first
-			}
-			let page = try #require(findSpacePage(in: sidebar.view))
+			let page = try #require(sidebar.view.recursiveSubviews.compactMap { $0 as? SpacePageView }.first)
 			page.reloadContent()
 			page.layoutSubtreeIfNeeded()
 
@@ -454,6 +451,84 @@ extension LiveSuite {
 				#expect(activity.isEligibleForHandoff)
 				#expect(!activity.isEligibleForSearch)
 				#expect(!activity.isEligibleForPublicIndexing)
+			}
+		}
+
+		@Test func `Switching tabs restores keyboard focus to the displayed web view while preserving overlay and sidebar focus`() async throws {
+			let store = BrowserStore()
+			try await withMainWindow(store: store) { controller, _, window in
+				@MainActor func isFirstResponderInside(_ view: NSView) -> Bool {
+					guard let responder = window.firstResponder as? NSView else { return false }
+					return responder === view || responder.isDescendant(of: view)
+				}
+
+				let tabA = try #require(controller.openTab(url: URL(string: "about:blank")!, select: true)).tab
+				let webViewA = try #require(controller.pool.webView(for: tabA.id))
+				#expect(await eventually { isFirstResponderInside(webViewA) })
+
+				let tabB = try #require(controller.openTab(url: URL(string: "about:blank")!, select: true)).tab
+				let webViewB = try #require(controller.pool.webView(for: tabB.id))
+				#expect(await eventually { isFirstResponderInside(webViewB) })
+
+				// Selecting Tab A via sidebar outlineView restores focus to Tab A's web view.
+				let page = try #require(controller.sidebarController.view.recursiveSubviews.compactMap { $0 as? SpacePageView }.first)
+				page.reloadOutline(animated: false)
+				let rowA = try #require((0..<page.outlineView.numberOfRows).first {
+					(page.outlineView.item(atRow: $0) as? SidebarNode)?.kind == .tab(tabA.id)
+				})
+				page.outlineView.selectRowIndexes(IndexSet(integer: rowA), byExtendingSelection: false)
+				#expect(await eventually { isFirstResponderInside(webViewA) })
+
+				// Find bar keeps keyboard focus across tab switches.
+				controller.findBar.present(for: webViewA)
+				#expect(isFirstResponderInside(controller.findBar))
+				store.selectTab(tabB.id)
+				#expect(await eventually { webViewB.superview === controller.webHost })
+				#expect(isFirstResponderInside(controller.findBar))
+				controller.findBar.dismiss()
+				#expect(isFirstResponderInside(webViewB))
+
+				// Command palette keeps keyboard focus across background tab switches.
+				controller.presentCommandPalette(mode: .openLocation)
+				#expect(controller.isCommandPaletteVisible)
+				let paletteResponder = window.firstResponder
+				store.selectTab(tabA.id)
+				#expect(await eventually { webViewA.superview === controller.webHost })
+				#expect(window.firstResponder === paletteResponder)
+				controller.dismissCommandPalette(restoreFocus: false)
+
+				// Inline space rename keeps keyboard focus across tab switches and restores web focus when dismissed.
+				page.beginRenamingSpace()
+				#expect(page.isRenamingSpace && isFirstResponderInside(controller.sidebarController.view))
+				store.selectTab(tabB.id)
+				#expect(await eventually { webViewB.superview === controller.webHost })
+				#expect(isFirstResponderInside(controller.sidebarController.view))
+				page.endSpaceRename(commit: false)
+				#expect(isFirstResponderInside(webViewB))
+
+				// Switching back to a tab with an open Peek focuses the Peek web view, not the background tab.
+				store.selectTab(tabA.id)
+				#expect(await eventually { webViewA.superview === controller.webHost && isFirstResponderInside(webViewA) })
+				controller.presentPeek(url: URL(string: "about:blank")!, profileID: tabA.profileID, sourceTabID: tabA.id)
+				let peekWebView = try #require(controller.activeTargetWebView)
+				#expect(peekWebView !== webViewA)
+				#expect(await eventually { isFirstResponderInside(peekWebView) })
+				store.selectTab(tabB.id)
+				#expect(await eventually { isFirstResponderInside(webViewB) })
+				store.selectTab(tabA.id)
+				#expect(await eventually { isFirstResponderInside(peekWebView) })
+				#expect(!isFirstResponderInside(webViewA))
+
+				// Returning to a tab with a parked Peek while an overlay or inline rename has focus preserves that focus.
+				store.selectTab(tabB.id)
+				#expect(await eventually { isFirstResponderInside(webViewB) })
+				page.beginRenamingSpace()
+				#expect(page.isRenamingSpace && isFirstResponderInside(controller.sidebarController.view))
+				store.selectTab(tabA.id)
+				#expect(await eventually { webViewA.superview === controller.webHost && controller.activeTargetWebView === peekWebView })
+				#expect(isFirstResponderInside(controller.sidebarController.view))
+				page.endSpaceRename(commit: false)
+				#expect(isFirstResponderInside(peekWebView))
 			}
 		}
 	}

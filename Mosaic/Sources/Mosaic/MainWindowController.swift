@@ -676,6 +676,14 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		updateHandoff()
 		peeksByTab[tabID]?.setParked(false)
 		syncActiveToolbarAndLoading()
+		focusActiveWebViewIfIdle()
+	}
+
+	private func focusActiveWebViewIfIdle() {
+		guard let window, !(window.firstResponder is NSView),
+		      !isCommandPaletteVisible, window.attachedSheet == nil,
+		      previewItemURL == nil, !sidebarController.isCreatingSpace else { return }
+		window.focus(activeTargetWebView)
 	}
 
 	private func syncActiveToolbarAndLoading(forceNilToolbar: Bool = false) {
@@ -902,6 +910,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 	func transientSidebarUIDidDismiss() {
 		sidebarLayout.transientUIDidDismiss()
+		focusActiveWebViewIfIdle()
 	}
 
 	func applyThemePalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {

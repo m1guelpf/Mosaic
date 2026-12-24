@@ -10,6 +10,8 @@
     try { Object.defineProperty(obj, key, { value, writable: true, configurable: true, enumerable: true }); return obj[key] === value; }
     catch { return false; }
   };
+  const chromeRuntime = globalThis.chrome?.runtime;
+  if (chromeRuntime?.getURL) defineProp(chromeRuntime, 'getURL', chromeRuntime.getURL.bind(chromeRuntime));
 
   // Keep patched WebKit wrapper objects strongly reachable so JSC GC cannot drop expando properties.
   const pinnedWrappers = [];

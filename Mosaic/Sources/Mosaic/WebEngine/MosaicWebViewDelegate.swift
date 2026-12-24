@@ -118,16 +118,27 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	})()
 	"""
 
-	private struct PendingUnloadProbe {
+	private struct PendingClose {
 		let interactive: Bool
-		let continuation: CheckedContinuation<Bool?, Never>
-		var timeoutTask: Task<Void, Never>?
+		var continuation: CheckedContinuation<Bool, Never>?
+		var receivedClose = false
+		var declined = false
+		var timeout: Task<Void, Never>?
+
+		var canPrompt: Bool {
+			interactive && continuation != nil && !declined
+		}
+
+		mutating func answer(_ allowed: Bool) {
+			continuation?.resume(returning: allowed && !declined)
+			continuation = nil
+		}
 	}
 
 	private var crashReloadLimiter = WebTabCrashReloadLimiter()
 	private var hoverPreconnectTask: Task<Void, Never>?
 	private var pendingPreconnectOrigin: URL?
-	private var pendingUnloadProbe: PendingUnloadProbe?
+	private var pendingClose: PendingClose?
 	private var isShowingBeforeUnloadPrompt = false
 	private var isShowingExternalAppPrompt = false
 	private(set) var isProcessResponsive = true
@@ -196,36 +207,19 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 
 	func confirmBeforeUnload(interactive: Bool = true) async -> Bool {
 		guard !canSkipBeforeUnloadCheck else { return true }
-		guard pendingUnloadProbe == nil, !isShowingBeforeUnloadPrompt else { return false }
-		if let result = await runSingleUnloadProbe(interactive: interactive) {
-			return result
-		}
-		// WebKit threw 'The WKWebView is suspended' — resume once, wait for the WebContent
-		// main thread to finish post-resume thaw work, and retry.
-		guard await webView.resumePage(), !canSkipBeforeUnloadCheck else { return true }
-		_ = await withTimeout(.milliseconds(500)) { [weak webView] () -> Bool? in
-			guard let webView, !webView.isClosedPage else { return nil }
-			_ = try? await webView.evaluateJavaScript("0", in: nil, contentWorld: .defaultClient)
-			return true
-		}
-		guard !canSkipBeforeUnloadCheck else { return true }
-		guard pendingUnloadProbe == nil, !isShowingBeforeUnloadPrompt else { return false }
-		return await runSingleUnloadProbe(interactive: interactive) ?? true
-	}
+		guard pendingClose == nil, !isShowingBeforeUnloadPrompt else { return false }
 
-	private func runSingleUnloadProbe(interactive: Bool) async -> Bool? {
-		await withCheckedContinuation { (continuation: CheckedContinuation<Bool?, Never>) in
-			pendingUnloadProbe = PendingUnloadProbe(interactive: interactive, continuation: continuation)
-			armUnloadProbeTimeout()
-			switch webView.tryClosePage() {
-				case .pending: break
-				case .suspended:
-					pendingUnloadProbe?.timeoutTask?.cancel()
-					pendingUnloadProbe = nil
-					continuation.resume(returning: nil)
-				default:
-					finishPendingUnloadProbe(allowed: true)
-			}
+		var result = webView.tryClosePage()
+		if result == .suspended {
+			guard await webView.resumePage(), !canSkipBeforeUnloadCheck else { return true }
+			guard pendingClose == nil, !isShowingBeforeUnloadPrompt else { return false }
+			result = webView.tryClosePage()
+		}
+		guard result == .pending else { return true }
+
+		return await withCheckedContinuation { continuation in
+			pendingClose = PendingClose(interactive: interactive, continuation: continuation)
+			waitForCloseReply()
 		}
 	}
 
@@ -237,24 +231,36 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		return true
 	}
 
-	private func armUnloadProbeTimeout() {
-		pendingUnloadProbe?.timeoutTask?.cancel()
-		pendingUnloadProbe?.timeoutTask = Task { @MainActor [weak self] in
-			do {
-				try await Task.sleep(for: .milliseconds(1500))
-				self?.finishPendingUnloadProbe(allowed: true)
-			} catch {}
+	// WebKit can request closure before it asks for confirmation.
+	// Wait for the page to process the request and any reply to the prompt.
+	private func waitForCloseReply() {
+		let timeout = Task { @MainActor [weak self] in
+			try? await Task.sleep(for: .milliseconds(1500))
+			guard !Task.isCancelled else { return }
+			// Keep the request until the page replies. A late prompt must stay silent.
+			self?.pendingClose?.answer(false)
+		}
+		pendingClose?.timeout = timeout
+		webView.evaluateJavaScript("0", in: nil, in: .defaultClient) { [weak self] result in
+			guard let self, let close = self.pendingClose, close.timeout == timeout else { return }
+			let pageReplied = (try? result.get()) != nil
+			self.finishClose(allowed: close.receivedClose && pageReplied)
 		}
 	}
 
-	private func finishPendingUnloadProbe(allowed: Bool) {
-		guard let probe = pendingUnloadProbe else { return }
-		pendingUnloadProbe = nil
-		probe.timeoutTask?.cancel()
-		probe.continuation.resume(returning: allowed)
+	private func finishClose(allowed: Bool) {
+		pendingClose?.timeout?.cancel()
+		pendingClose?.answer(allowed)
+		pendingClose = nil
 	}
 
 	private func presentBeforeUnloadPrompt(host: String?) async -> Bool {
+		if pendingClose?.canPrompt == false { return false }
+		let request = PageDialogRequest(kind: .beforeunload, message: "Leave site? Changes you made may not be saved.")
+		if let intercepted = await onInterceptDialog?(request) {
+			return intercepted.accepted
+		}
+		prepareForDialog()
 		if let beforeUnloadPrompter {
 			return await beforeUnloadPrompter(host)
 		}
@@ -298,7 +304,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	func detach(closing: Bool) {
-		finishPendingUnloadProbe(allowed: true)
+		finishClose(allowed: true)
 		hoverPreconnectTask?.cancel()
 		hoverPreconnectTask = nil
 		cancelTrustEvaluation()
@@ -723,7 +729,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	func _webViewWebProcessDidBecomeUnresponsive(_: WKWebView) {
 		isProcessResponsive = false
 		onProcessResponsivenessChanged?(false)
-		finishPendingUnloadProbe(allowed: true)
+		finishClose(allowed: true)
 		scheduleUnresponsiveBanner(after: .milliseconds(2500))
 	}
 
@@ -749,7 +755,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		self.webView.hasCommittedNavigation = false
 		cancelTrustEvaluation()
 		pendingServerTrust = nil
-		finishPendingUnloadProbe(allowed: true)
+		finishClose(allowed: true)
 		clearUnresponsiveState()
 		self.webView.overlayState.clearBanner(.pointerLocked)
 		let origin = webView.url?.originKey ?? "none"
@@ -805,11 +811,11 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	func webViewDidClose(_: WKWebView) {
-		if pendingUnloadProbe != nil {
-			finishPendingUnloadProbe(allowed: true)
-			return
+		if pendingClose != nil {
+			pendingClose?.receivedClose = true
+		} else {
+			onCloseRequested?()
 		}
-		onCloseRequested?()
 	}
 
 	@objc(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:)
@@ -823,38 +829,21 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 			completionHandler(true)
 			return
 		}
-		if let probe = pendingUnloadProbe, !probe.interactive {
-			completionHandler(false)
-			finishPendingUnloadProbe(allowed: false)
-			return
-		}
-		pendingUnloadProbe?.timeoutTask?.cancel()
-		pendingUnloadProbe?.timeoutTask = nil
+		pendingClose?.timeout?.cancel()
+		pendingClose?.timeout = nil
 		isShowingBeforeUnloadPrompt = true
 		let host = frame.securityOrigin.host.nonEmptyTrimmed ?? webView.url?.host(percentEncoded: false)?.nonEmptyTrimmed
 		Task { @MainActor [weak self] in
 			guard let self else { completionHandler(true); return }
-			defer { self.isShowingBeforeUnloadPrompt = false }
-			let leave: Bool
-			if let intercepted = await self.onInterceptDialog?(
-				PageDialogRequest(kind: .beforeunload, message: "Leave site? Changes you made may not be saved.")
-			) {
-				leave = intercepted.accepted
-			} else {
-				self.prepareForDialog()
-				leave = await self.presentBeforeUnloadPrompt(host: host)
-			}
+			let leave = await presentBeforeUnloadPrompt(host: host)
+			isShowingBeforeUnloadPrompt = false
+			pendingClose?.declined = !leave
 			completionHandler(leave)
-			if !leave {
-				let wasProbe = self.pendingUnloadProbe != nil
-				self.finishPendingUnloadProbe(allowed: false)
-				if !wasProbe, self.webView.isLoading, self.webView.isInteractivePage {
-					// WebKit leaves pending API navigation state (isLoading/url) stuck when beforeunload
-					// cancels load(_:) or goBack(); a same-document replaceState in .defaultClient resets it.
-					self.webView.evaluateJavaScript("try { history.replaceState(history.state, '', location.href); } catch (_) {}", in: nil, in: .defaultClient)
-				}
-			} else if self.pendingUnloadProbe != nil {
-				self.armUnloadProbeTimeout()
+			if pendingClose != nil {
+				waitForCloseReply()
+			} else if !leave, self.webView.isLoading, self.webView.isInteractivePage {
+				// WebKit can leave the loading state active after a cancelled navigation.
+				self.webView.evaluateJavaScript("try { history.replaceState(history.state, '', location.href); } catch (_) {}", in: nil, in: .defaultClient)
 			}
 		}
 	}

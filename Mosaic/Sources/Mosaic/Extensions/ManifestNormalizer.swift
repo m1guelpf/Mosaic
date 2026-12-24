@@ -35,7 +35,7 @@ enum ManifestNormalizer: Sendable {
 	static func normalizeDirectory(at directoryURL: URL) throws -> ManifestNormalizationResult {
 		let manifestURL = directoryURL.appending(path: "manifest.json", directoryHint: .notDirectory)
 		guard FileManager.default.fileExists(atPath: manifestURL.path) else { throw ManifestNormalizerError.missingManifest }
-		let (normalized, result, workerInfo) = try normalizeJSON(Data(contentsOf: manifestURL))
+		let (normalized, result, workerInfo, hasIsolatedContentScripts) = try normalizeJSON(Data(contentsOf: manifestURL))
 		if result.metadata.needsCompatBridge {
 			try ExtensionCompatScript.writeFiles(
 				in: directoryURL,
@@ -44,9 +44,38 @@ enum ManifestNormalizer: Sendable {
 				isModuleWorker: workerInfo?.isModule ?? false
 			)
 		}
-		let data = try JSONSerialization.data(withJSONObject: normalized, options: [.sortedKeys, .prettyPrinted])
-		try MosaicPaths.writePrivateFile(data, to: manifestURL)
+		if hasIsolatedContentScripts {
+			try ExtensionCompatScript.writeContentCleanupScript(in: directoryURL)
+		}
+		try writeManifest(normalized, to: manifestURL)
 		return result
+	}
+
+	/// Refreshes Mosaic-managed shims on disk before loading an installed bundle,
+	/// migrating pre-existing bundles to include the content-script cleanup shim when needed.
+	static func prepareBundleForLoad(at directoryURL: URL, metadata: ExtensionManifestMetadata = ExtensionManifestMetadata()) throws {
+		if metadata.needsCompatBridge {
+			try ExtensionCompatScript.writeCompatScript(in: directoryURL, permissions: Set(metadata.compatPermissions), suppressInstall: true)
+		}
+		let cleanupURL = directoryURL.appending(path: ExtensionCompatScript.contentCleanupFilename, directoryHint: .notDirectory)
+		if FileManager.default.fileExists(atPath: cleanupURL.path) {
+			try ExtensionCompatScript.writeContentCleanupScript(in: directoryURL)
+			return
+		}
+		let manifestURL = directoryURL.appending(path: "manifest.json", directoryHint: .notDirectory)
+		guard FileManager.default.fileExists(atPath: manifestURL.path),
+		      var manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any] else { return }
+		let (hasScripts, changed) = applyContentCleanupToManifest(&manifest)
+		guard hasScripts else { return }
+		if changed {
+			try writeManifest(manifest, to: manifestURL)
+		}
+		try ExtensionCompatScript.writeContentCleanupScript(in: directoryURL)
+	}
+
+	private static func writeManifest(_ manifest: [String: Any], to url: URL) throws {
+		let data = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys, .prettyPrinted])
+		try MosaicPaths.writePrivateFile(data, to: url)
 	}
 
 	private static let permissionLabels: [(permissions: Set<String>, label: String)] = [
@@ -82,7 +111,7 @@ enum ManifestNormalizer: Sendable {
 		}
 	}
 
-	private static func normalizeJSON(_ data: Data) throws -> ([String: Any], ManifestNormalizationResult, (path: String, isModule: Bool)?) {
+	private static func normalizeJSON(_ data: Data) throws -> ([String: Any], ManifestNormalizationResult, (path: String, isModule: Bool)?, Bool) {
 		guard var manifest = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ManifestNormalizerError.invalidManifestJSON }
 		guard let rawName = manifest["name"] as? String,
 		      let version = manifest["version"] as? String,
@@ -144,8 +173,9 @@ enum ManifestNormalizer: Sendable {
 			hasServiceWorker: hasServiceWorker
 		)
 		let workerInfo = metadata.needsCompatBridge ? applyCompatToManifest(&manifest) : nil
+		let hasIsolatedContentScripts = applyContentCleanupToManifest(&manifest).hasScripts
 
-		return (manifest, ManifestNormalizationResult(name: rawName, version: version, metadata: metadata), workerInfo)
+		return (manifest, ManifestNormalizationResult(name: rawName, version: version, metadata: metadata), workerInfo, hasIsolatedContentScripts)
 	}
 
 	static func normalizeHostPermissionPattern(_ pattern: String) -> String {
@@ -189,5 +219,27 @@ enum ManifestNormalizer: Sendable {
 		}
 		manifest["background"] = bg
 		return workerInfo
+	}
+
+	private static func applyContentCleanupToManifest(_ manifest: inout [String: Any]) -> (hasScripts: Bool, changed: Bool) {
+		guard var scripts = manifest["content_scripts"] as? [[String: Any]], !scripts.isEmpty else { return (false, false) }
+		let cleanupFile = ExtensionCompatScript.contentCleanupFilename
+		var hasScripts = false
+		var changed = false
+		for i in scripts.indices {
+			guard (scripts[i]["world"] as? String)?.uppercased() != "MAIN",
+			      var js = scripts[i]["js"] as? [String], !js.isEmpty else { continue }
+			hasScripts = true
+			if js.first != cleanupFile {
+				js.removeAll { $0 == cleanupFile }
+				js.insert(cleanupFile, at: 0)
+				scripts[i]["js"] = js
+				changed = true
+			}
+		}
+		if changed {
+			manifest["content_scripts"] = scripts
+		}
+		return (hasScripts, changed)
 	}
 }

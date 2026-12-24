@@ -127,12 +127,29 @@ final class SidebarTabCellView: HoverTableCellView {
 	private let peekBadge = PeekBadgeView(iconSize: 14, iconRadius: 3)
 	private let trailingStack = NSStackView.make(.horizontal, spacing: 2)
 	private let statusDot = NSView()
+	private struct RenderState: Equatable {
+		let displayTitle: String
+		let url: String
+		let pinnedURL: String?
+		let kind: TabKind
+		let isMuted: Bool
+		let isSelected: Bool
+		let runtimeIndicator: TabRowIndicator
+		let faviconID: ObjectIdentifier?
+		let palette: SpacePalette
+		let peekIndicator: ActivePeekIndicator?
+	}
+
 	private var titleLeadingConstraint: Constraint?
-	private var isSelectedRow = false
 	private var isDriftedPinned = false
 	private var sleepsPinnedOnClose = false
 	private var portLabelText: String?
-	private var lastFadeKey: (title: String, selected: Bool, width: CGFloat)?
+	private var lastFadeKey: (title: String, width: CGFloat)?
+	private var lastRenderState: RenderState?
+
+	private var isSelectedRow: Bool {
+		lastRenderState?.isSelected ?? false
+	}
 
 	var displayedPortLabel: String? {
 		portContainer.isHidden ? nil : portLabel.stringValue
@@ -206,7 +223,7 @@ final class SidebarTabCellView: HoverTableCellView {
 	}
 
 	private func updateTitleFadeIfNeeded() {
-		let key = (titleLabel.stringValue, isSelectedRow, titleLabel.bounds.width)
+		let key = (titleLabel.stringValue, titleLabel.bounds.width)
 		if let last = lastFadeKey, last == key {
 			return
 		}
@@ -215,23 +232,37 @@ final class SidebarTabCellView: HoverTableCellView {
 	}
 
 	func configure(tab: TabRecord, runtime: TabRuntimeState, isSelected: Bool, palette: SpacePalette, isPrivate: Bool = false, peekIndicator: ActivePeekIndicator? = nil) {
+		let displayTitle = tab.displayTitle
+		let favicon = FaviconCache.shared.cachedImage(for: tab, isPrivate: isPrivate)
+		let state = RenderState(
+			displayTitle: displayTitle,
+			url: tab.url,
+			pinnedURL: tab.pinnedURL,
+			kind: tab.kind,
+			isMuted: tab.isMuted,
+			isSelected: isSelected,
+			runtimeIndicator: runtime.rowIndicator,
+			faviconID: favicon.map(ObjectIdentifier.init),
+			palette: palette,
+			peekIndicator: peekIndicator
+		)
+		guard lastRenderState != state else { return }
+		lastRenderState = state
 		self.palette = palette
-		isSelectedRow = isSelected
 		isDriftedPinned = tab.isPinnedURLDrifted
 		resetCap.isEnabled = isDriftedPinned
 		resetCap.toolTip = isDriftedPinned ? tab.pinnedURL.map { "Return to \($0)" } : nil
 		slashLabel.textColor = palette.primaryText.withAlphaComponent(0.36)
 		titleLeadingConstraint?.update(offset: isDriftedPinned ? 20 : 11)
 
-		titleLabel.stringValue = tab.displayTitle
-		titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+		titleLabel.stringValue = displayTitle
 		titleLabel.textColor = isSelected ? palette.primaryText : palette.primaryText.withAlphaComponent(0.84)
 		portLabelText = tab.localhostPortLabel
 		portLabel.stringValue = portLabelText ?? ""
 		portLabel.textColor = palette.overlay(dark: 0.46, light: 0.44)
-		toolTip = "\(tab.displayTitle)\n\(tab.url)"
+		toolTip = "\(displayTitle)\n\(tab.url)"
 
-		if let favicon = FaviconCache.shared.cachedImage(for: tab, isPrivate: isPrivate) {
+		if let favicon {
 			iconView.image = favicon; iconView.contentTintColor = nil
 		} else {
 			iconView.image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)
@@ -295,8 +326,7 @@ final class SidebarTabCellView: HoverTableCellView {
 
 	override func prepareForReuse() {
 		onClose = nil; onResetPinned = nil; onToggleMute = nil
-		isSelectedRow = false
-		isDriftedPinned = false; sleepsPinnedOnClose = false; portLabelText = nil; lastFadeKey = nil
+		isDriftedPinned = false; sleepsPinnedOnClose = false; portLabelText = nil; lastFadeKey = nil; lastRenderState = nil
 		portLabel.stringValue = ""; portContainer.isHidden = true; peekBadge.isHidden = true; resetCap.isEnabled = false
 		resetCap.layer?.backgroundColor = NSColor.clear.cgColor
 		super.prepareForReuse()
@@ -309,6 +339,7 @@ final class SidebarFolderCellView: HoverTableCellView {
 
 	private let iconView = NSImageView()
 	private let nameLabel = NSTextField(labelWithString: "")
+	private var lastRenderKey: (symbol: String, title: String, palette: SpacePalette, prominent: Bool)?
 
 	override init(frame frameRect: NSRect) {
 		super.init(frame: frameRect)
@@ -322,6 +353,9 @@ final class SidebarFolderCellView: HoverTableCellView {
 	}
 
 	func configure(symbol: String, title: String, palette: SpacePalette, prominent: Bool) {
+		let key = (symbol, title, palette, prominent)
+		if let last = lastRenderKey, last == key { return }
+		lastRenderKey = key
 		self.palette = palette
 		iconView.symbolConfiguration = .init(pointSize: prominent ? 16.5 : 14, weight: .medium)
 		iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
@@ -330,6 +364,11 @@ final class SidebarFolderCellView: HoverTableCellView {
 		nameLabel.stringValue = title
 		nameLabel.textColor = prominent ? palette.primaryText : palette.secondaryText
 		updateAppearance()
+	}
+
+	override func prepareForReuse() {
+		lastRenderKey = nil
+		super.prepareForReuse()
 	}
 
 	override var collapseIconView: NSImageView? { iconView }
@@ -357,6 +396,7 @@ final class SidebarDividerCellView: NSTableCellView {
 	private let clearLabel = NSTextField(labelWithString: "Clear")
 	private var palette: SpacePalette = .default
 	private(set) var isClearVisible = false
+	private var lastRenderKey: (palette: SpacePalette, hasPinnedAbove: Bool)?
 
 	var showsArrow: Bool {
 		!clearArrow.isHidden
@@ -419,6 +459,9 @@ final class SidebarDividerCellView: NSTableCellView {
 	}
 
 	func configure(palette: SpacePalette, hasPinnedAbove: Bool, isSidebarHovered: Bool) {
+		let key = (palette, hasPinnedAbove)
+		if let last = lastRenderKey, last == key, isClearVisible == isSidebarHovered { return }
+		lastRenderKey = key
 		self.palette = palette
 		line.layer?.backgroundColor = palette.hairline.cgColor
 		trailingLine.layer?.backgroundColor = palette.hairline.cgColor
@@ -448,6 +491,7 @@ final class SidebarDividerCellView: NSTableCellView {
 	override func prepareForReuse() {
 		super.prepareForReuse()
 		onClear = nil
+		lastRenderKey = nil
 		clearArrow.layer?.removeAnimation(forKey: "arrowPressBounce")
 		setClearVisible(false, animated: false)
 	}

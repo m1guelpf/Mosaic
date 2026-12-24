@@ -232,7 +232,7 @@ final class TabLifecycleManager {
 		session.isAudioPlaying || session.isPictureInPicture || session.runtimeState.hasActiveMediaCapture || session.webView.isInFullscreenSession
 	}
 
-	private static func physicalFootprintBytes(for pid: pid_t) -> UInt64 {
+	static func physicalFootprintBytes(for pid: pid_t) -> UInt64 {
 		guard pid > 0 else { return 0 }
 		var usage = rusage_info_v4()
 		let status = withUnsafeMutablePointer(to: &usage) { pointer in

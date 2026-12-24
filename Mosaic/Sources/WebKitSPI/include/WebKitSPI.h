@@ -111,6 +111,7 @@ WK_SWIFT_UI_ACTOR
 @end
 
 WK_SWIFT_UI_ACTOR extern WKWebsiteDataStore *MosaicCreateTunedDataStore(NSUUID * _Nullable profileID, BOOL isPrivate);
+WK_SWIFT_UI_ACTOR extern WKWebViewConfiguration *MosaicCreateExtensionWebViewConfiguration(WKWebsiteDataStore *dataStore);
 WK_SWIFT_UI_ACTOR extern void MosaicConfigureWebViewConfiguration(
     WKWebViewConfiguration *configuration, MosaicProcessPool *processPool, _WKVisitedLinkStore * _Nullable visitedLinkStore, NSString * _Nullable processDisplayName);
 WK_SWIFT_UI_ACTOR extern void MosaicConfigureSafariParityPreferences(WKPreferences *preferences);

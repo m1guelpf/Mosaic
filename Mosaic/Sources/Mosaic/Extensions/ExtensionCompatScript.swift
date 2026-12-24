@@ -6,9 +6,15 @@ enum ExtensionCompatScript: Sendable {
 	static let internalPortID = "mosaic-internal-compat"
 	static let compatFilename = "_mosaic_compat.js"
 	static let bootstrapFilename = "_mosaic_sw_bootstrap.js"
+	static let contentCleanupFilename = "_mosaic_content_cleanup.js"
 	static let suppressInstallCap = "suppressInstall"
 
 	private static let body = loadResource("extension-compat")
+	private static let contentCleanupStamped: (stamp: Data, payload: Data) = {
+		let bodyData = Data(loadResource("extension-content-cleanup").utf8)
+		let stamp = Data("// mosaic-sha256: \(SHA256.hash(data: bodyData).hexString)\n".utf8)
+		return (stamp, stamp + bodyData)
+	}()
 
 	@MainActor static let embeddedExtensionFrameUserScript = WKUserScript(
 		source: "(() => {\n  const SCHEME = \(URL.webExtensionScheme.jsonEncoded);\n\(loadResource("extension-frame-relay"))})();\n",
@@ -47,17 +53,24 @@ enum ExtensionCompatScript: Sendable {
 	}
 
 	static func writeCompatScript(in directoryURL: URL, permissions: Set<String>, suppressInstall: Bool = false) throws {
-		let script = makeScript(permissions: permissions, suppressInstall: suppressInstall)
-		let stamp = "// mosaic-compat-sha256: \(SHA256.hash(data: Data(script.utf8)).hexString)\n"
-		let stampData = Data(stamp.utf8)
-		let url = directoryURL.appending(path: compatFilename, directoryHint: .notDirectory)
+		let bodyData = Data(makeScript(permissions: permissions, suppressInstall: suppressInstall).utf8)
+		let stamp = Data("// mosaic-sha256: \(SHA256.hash(data: bodyData).hexString)\n".utf8)
+		try writeStampedData(stamp + bodyData, stamp: stamp, filename: compatFilename, in: directoryURL)
+	}
+
+	static func writeContentCleanupScript(in directoryURL: URL) throws {
+		try writeStampedData(contentCleanupStamped.payload, stamp: contentCleanupStamped.stamp, filename: contentCleanupFilename, in: directoryURL)
+	}
+
+	private static func writeStampedData(_ payload: Data, stamp: Data, filename: String, in directoryURL: URL) throws {
+		let url = directoryURL.appending(path: filename, directoryHint: .notDirectory)
 		if let handle = try? FileHandle(forReadingFrom: url) {
 			defer { try? handle.close() }
-			if let prefix = try? handle.read(upToCount: stampData.count), prefix == stampData {
+			if let prefix = try? handle.read(upToCount: stamp.count), prefix == stamp {
 				return
 			}
 		}
-		try MosaicPaths.writePrivateFile(stampData + Data(script.utf8), to: url)
+		try MosaicPaths.writePrivateFile(payload, to: url)
 	}
 
 	static func writeFiles(

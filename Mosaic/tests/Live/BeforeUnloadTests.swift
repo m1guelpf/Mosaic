@@ -96,7 +96,8 @@ extension LiveSuite {
 			}
 		}
 
-		@Test func `beforeunload controls host close across live, suspended, hibernation capture, and clean pages`() async throws {
+		@Test(arguments: [0, 150])
+		func `beforeunload controls host close across live, suspended, hibernation capture, and clean pages`(delayMS: Int) async throws {
 			let server = try await startArmedServer()
 			defer { server.stop() }
 
@@ -109,8 +110,16 @@ extension LiveSuite {
 				webView.load(URLRequest(url: server.url("/armed")))
 				await webView.waitUntilLoaded(timeout: .seconds(5))
 				await activatePage(webView)
+				// The longer delay exceeds the WebKit close timeout.
+				_ = try await webView.evaluateJavaScript("""
+				addEventListener('beforeunload', () => {
+					const end = performance.now() + \(delayMS);
+					while (performance.now() < end) {}
+				});
+				""")
 
-				probe.allow = false
+				#expect(await delegate.confirmBeforeUnload(interactive: false) == false)
+				#expect(probe.isEmpty)
 				#expect(await delegate.confirmBeforeUnload() == false)
 				#expect(probe.count == 1 && !webView.isClosedPage && !closeRequested)
 

@@ -459,3 +459,10 @@ enum ExtensionHarness {
 		}
 	}
 }
+
+@MainActor
+extension NSView {
+	var recursiveSubviews: [NSView] {
+		subviews + subviews.flatMap(\.recursiveSubviews)
+	}
+}

@@ -444,6 +444,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 
 	func reloadFavorites(for space: Space? = nil, selectionOverride override: SelectionOverride? = nil, animateReorder: Bool = false) {
 		guard let space = resolveSpace(space) else { return }
+		let wasHidden = favoritesGrid.isHidden
 		favoritesGrid.update(
 			tabs: store.favorites(for: space.profileID),
 			activeTabID: resolvedActiveTabID(for: override ?? selectionOverride),
@@ -452,7 +453,9 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			peekIndicators: peekIndicators,
 			animateReorder: animateReorder
 		)
-		contentTopConstraint?.update(offset: contentTopOffset)
+		if favoritesGrid.isHidden != wasHidden {
+			contentTopConstraint?.update(offset: contentTopOffset)
+		}
 	}
 
 	func reloadOutline(for space: Space? = nil, animated: Bool = true) {
@@ -737,10 +740,10 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 
 	private func refreshVisibleCells(where predicate: (SidebarNode.Kind) -> Bool = { _ in true }) {
 		let (peeks, activeID) = (peekIndicators, effectiveActiveTabID)
-		for row in 0..<outlineView.numberOfRows {
+		outlineView.enumerateAvailableRowViews { rowView, row in
 			guard let node = outlineView.item(atRow: row) as? SidebarNode,
 			      predicate(node.kind),
-			      let cell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) else { continue }
+			      let cell = rowView.view(atColumn: 0) as? NSView else { return }
 			configureCell(cell, for: node.kind, activeID: activeID, peeks: peeks)
 		}
 	}

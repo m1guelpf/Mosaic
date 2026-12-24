@@ -46,10 +46,8 @@ extension LiveSuite {
 				#expect(throws: NativeMessagingError.originNotAllowed(otherID)) { _ = try bridge.resolveHost(named: "com.mosaic.echo", chromeID: otherID) }
 				#expect(throws: NativeMessagingError.hostNotFound("com.mosaic.missing")) { _ = try bridge.resolveHost(named: "com.mosaic.missing", chromeID: allowedID) }
 
-				let resolved = try bridge.resolveHost(named: "com.mosaic.echo", chromeID: allowedID)
-				let reqFrame = try NativeMessagingFraming.encodeFrame(jsonObject: ["ping": 42])
-				let replyData = try await bridge.sendOneShot(frame: reqFrame, extensionID: UUID(), manifest: resolved, chromeID: allowedID)
-				let reply = try #require(try NativeMessagingFraming.decodeJSON(replyData) as? [String: Any])
+				let result = try await bridge.sendOneShot(jsonObject: ["ping": 42], extensionID: UUID(), hostName: manifest.name, chromeID: allowedID)
+				let reply = try #require(result as? [String: Any])
 				#expect((reply["origin"] as? String) == "chrome-extension://\(allowedID)/")
 				#expect(((reply["echo"] as? [String: Int])?["ping"]) == 42)
 				await bridge.shutdownAndWait(timeout: .milliseconds(300))
@@ -101,11 +99,8 @@ extension LiveSuite {
 				let wrapperHost = try makeHost("com.mosaic.wrapper", ext: "sh", body: "#!/bin/sh\n\"\(multiHost.path)\" \"$@\"\n")
 
 				@MainActor func roundTrip(_ bridge: NativeMessagingBridge, _ manifest: NativeMessagingHostManifest, _ payload: [String: Any]) async throws -> [String: Any] {
-					let data = try await bridge.sendOneShot(
-						frame: NativeMessagingFraming.encodeFrame(jsonObject: payload),
-						extensionID: extID, manifest: manifest, chromeID: allowedID
-					)
-					return try #require(try NativeMessagingFraming.decodeJSON(data) as? [String: Any])
+					let reply = try await bridge.sendOneShot(jsonObject: payload, extensionID: extID, hostName: manifest.name, chromeID: allowedID)
+					return try #require(reply as? [String: Any])
 				}
 
 				let fastBridge = NativeMessagingBridge(searchDirectories: [tempDir], eofGrace: .milliseconds(40), sigtermGrace: .milliseconds(80))
@@ -138,16 +133,21 @@ extension LiveSuite {
 					searchDirectories: [tempDir], maxSessionsPerExtension: 2, maxTotalSessions: 2,
 					eofGrace: .seconds(10), sigtermGrace: .seconds(30)
 				)
-				let sleepFrame = try NativeMessagingFraming.encodeFrame(jsonObject: ["mode": "sleep"])
 				let tasks = (0..<2).map { _ in
-					Task { @MainActor in try await cappedBridge.sendOneShot(frame: sleepFrame, extensionID: extID, manifest: multiHost, chromeID: allowedID) }
+					Task { @MainActor in
+						_ = try await roundTrip(cappedBridge, multiHost, ["mode": "sleep"])
+					}
 				}
 				#expect(await eventually(timeout: .seconds(2)) { cappedBridge.activeProcessIDs.count == 2 })
+				#expect(!cappedBridge.hasOpenPort(for: extID))
 				let spawnedPIDs = cappedBridge.activeProcessIDs
-				let pingFrame = try NativeMessagingFraming.encodeFrame(jsonObject: ["op": "ping"])
 				await #expect(throws: NativeMessagingError.tooManySessions) {
-					_ = try await cappedBridge.sendOneShot(frame: pingFrame, extensionID: extID, manifest: multiHost, chromeID: allowedID)
+					_ = try await roundTrip(cappedBridge, multiHost, ["op": "ping"])
 				}
+
+				tasks[0].cancel()
+				await #expect(throws: CancellationError.self) { _ = try await tasks[0].value }
+				#expect(cappedBridge.activeProcessIDs.count == 1)
 
 				let start = ContinuousClock.now
 				await cappedBridge.shutdownAndWait(timeout: .milliseconds(120))
@@ -155,13 +155,11 @@ extension LiveSuite {
 				for pid in spawnedPIDs {
 					#expect(await eventually(timeout: .seconds(1)) { !Self.isAlive(pid) })
 				}
-				for t in tasks {
-					_ = try? await t.value
-				}
+				await #expect(throws: NativeMessagingError.hostExitedWithoutReply) { _ = try await tasks[1].value }
 			}
 		}
 
-		@Test func `Live WKWebExtension connectNative and sendNativeMessage round-trip, disconnect on bad JSON, and reap on unload`() async throws {
+		@Test func `Native messages round-trip, bad JSON disconnects, and reload and unload release old hosts`() async throws {
 			try await withTempDirectory("mosaic-live-native") { tempRoot in
 				let storeRoot = tempRoot.appending(path: "store", directoryHint: .isDirectory)
 				let hostsDir = tempRoot.appending(path: "hosts", directoryHint: .isDirectory)
@@ -169,9 +167,10 @@ extension LiveSuite {
 				try FileManager.default.createDirectory(at: hostsDir, withIntermediateDirectories: true)
 
 				let (crxData, chromeID) = try CRX3Fixture.buildSigned(files: [
-					"manifest.json": #"{"manifest_version":3,"name":"Native Live","version":"1.0.0","description":"test","background":{"service_worker":"bg.js","type":"module"},"permissions":["nativeMessaging","notifications"]}"#,
+					"manifest.json": #"{"manifest_version":3,"name":"Native Live","version":"1.0.0","description":"test","background":{"service_worker":"bg.js","type":"module"},"permissions":["nativeMessaging"]}"#,
+					"reload.html": "<!doctype html><meta charset=utf-8>",
 					"bg.js": """
-					async function run() {
+					browser.runtime.onMessage.addListener(async () => {
 					  const oneShot = await browser.runtime.sendNativeMessage("com.mosaic.liveport", { seq: 1 });
 					  if (oneShot?.pong !== 1) throw new Error("Bad oneShot");
 					  const port = browser.runtime.connectNative("com.mosaic.liveport");
@@ -196,9 +195,8 @@ extension LiveSuite {
 					    badPort.onDisconnect.addListener(() => { clearTimeout(t); resolve(); });
 					    badPort.postMessage({ mode: "bad_json" });
 					  });
-					  await browser.notifications.create("native-live-ok", { type: "basic", title: "OK", message: String(portPid) });
-					}
-					run().catch(err => browser.notifications.create("native-live-err", { type: "basic", title: "ERR", message: String(err) }));
+					  return portPid;
+					});
 					""",
 				])
 
@@ -219,22 +217,34 @@ extension LiveSuite {
 				try JSONEncoder().encode(hostManifest).write(to: hostsDir.appending(path: "com.mosaic.liveport.json"))
 
 				let profileID = try await ExtensionHarness.seededProfileID()
-				let notifBackend = TestNotificationClient()
-				let nativeBridge = NativeMessagingBridge(searchDirectories: [hostsDir], eofGrace: .milliseconds(40), sigtermGrace: .milliseconds(80))
-				let manager = ExtensionManager(storageRoot: storeRoot, nativeMessaging: nativeBridge, notifications: notifBackend, downloader: { _ in crxData })
+				let nativeBridge = NativeMessagingBridge(searchDirectories: [hostsDir], maxSessionsPerExtension: 2, eofGrace: .milliseconds(40), sigtermGrace: .milliseconds(80))
+				let manager = ExtensionManager(storageRoot: storeRoot, nativeMessaging: nativeBridge, notifications: TestNotificationClient(), downloader: { _ in crxData })
 				manager.dataStoreProvider = { _ in .nonPersistent() }
 
 				let record = try await manager.installFromChromeWebStore(chromeID, profileID: profileID)
-				let okKey = ExtensionCompatBridge.systemNotificationID(record.id, "native-live-ok")
-				let errKey = ExtensionCompatBridge.systemNotificationID(record.id, "native-live-err")
-				#expect(await eventually(timeout: .seconds(15)) { notifBackend.delivered[okKey] != nil || notifBackend.delivered[errKey] != nil })
-				#expect(notifBackend.delivered[errKey] == nil, "Worker error: \(notifBackend.delivered[errKey]?.body ?? "")")
+				let context = try #require(manager.controller(for: profileID).extensionContexts.first)
+				let page = WKWebView(frame: .zero, configuration: try #require(context.webViewConfiguration))
+				page.load(URLRequest(url: context.baseURL.appending(path: "reload.html")))
+				try #require(await eventually { !page.isLoading && page.url != nil })
 
-				let livePortPID = try pid_t(#require(notifBackend.delivered[okKey].flatMap { Int32($0.body) }))
-				#expect(Darwin.kill(livePortPID, 0) == 0)
+				@MainActor func connect() async throws -> pid_t {
+					try await context.loadBackgroundContent()
+					let pid: Int? = try await page.asyncJS("return await browser.runtime.sendMessage('connect')")
+					let host = try pid_t(#require(pid))
+					#expect(nativeBridge.activeProcessIDs == [host] && nativeBridge.hasOpenPort(for: record.id))
+					return host
+				}
 
+				let livePortPID = try await connect()
+				// Check cleanup before a new request can start another host.
+				_ = try await page.evaluateJavaScript("browser.runtime.reload()")
+				try #require(await eventually { !Self.isAlive(livePortPID) && !nativeBridge.hasPendingProcesses })
+
+				let newPortPID = try await connect()
+				#expect(newPortPID != livePortPID)
 				await manager.uninstall(record.id)
-				#expect(await eventually(timeout: .seconds(2)) { Darwin.kill(livePortPID, 0) == -1 && errno == ESRCH && !nativeBridge.hasPendingProcesses })
+				#expect(!nativeBridge.hasOpenPort(for: record.id))
+				#expect(await eventually(timeout: .seconds(2)) { !Self.isAlive(newPortPID) && !nativeBridge.hasPendingProcesses })
 			}
 		}
 	}

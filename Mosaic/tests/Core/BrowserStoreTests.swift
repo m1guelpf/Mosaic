@@ -1886,6 +1886,73 @@ extension CoreSuite.Store {
 			#expect(store.tabs[id: fresh3.id] == nil)
 			#expect(store.activeSpaceID == workSpace.id && store.activeTabID == workTab.id)
 		}
+
+		@Test func `Tab metadata and selection updates only reconfigure affected sidebar rows`() async throws {
+			let store = BrowserStore()
+			let spaceID = try #require(store.activeSpaceID)
+			let folder = try #require(store.createFolder(name: "Docs", in: spaceID))
+			let pinned = try #require(store.openTab(url: URL(string: "https://pinned.example")!, title: "Pinned", kind: .pinned, in: spaceID))
+			let tab1 = try #require(store.openTab(url: URL(string: "https://one.example")!, title: "One", kind: .today, in: spaceID))
+			let tab2 = try #require(store.openTab(url: URL(string: "https://two.example")!, title: "Two", kind: .today, in: spaceID))
+			let tab3 = try #require(store.openTab(url: URL(string: "https://three.example")!, title: "Three", kind: .today, in: spaceID))
+
+			let sidebar = SidebarViewController(store: store, adblockManager: AdblockManager())
+			let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 228, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+			window.isReleasedWhenClosed = false
+			window.contentViewController = sidebar
+			window.setContentSize(NSSize(width: 228, height: 700))
+			hideTestWindow(window)
+			window.layoutIfNeeded()
+			defer { window.close() }
+
+			let page = try #require(sidebar.view.recursiveSubviews.compactMap { $0 as? SpacePageView }.first)
+			page.layoutSubtreeIfNeeded()
+			page.outlineView.tile()
+			page.outlineView.layoutSubtreeIfNeeded()
+			window.displayIfNeeded()
+			try await Task.sleep(for: .milliseconds(50))
+
+			func cell<T: NSView>(for kind: SidebarNode.Kind, as _: T.Type = T.self) throws -> T {
+				let row = try #require((0..<page.outlineView.numberOfRows).first {
+					(page.outlineView.item(atRow: $0) as? SidebarNode)?.kind == kind
+				})
+				return try #require(page.outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? T)
+			}
+
+			let cell1: SidebarTabCellView = try cell(for: .tab(tab1.id))
+			let cell2: SidebarTabCellView = try cell(for: .tab(tab2.id))
+			let cell3: SidebarTabCellView = try cell(for: .tab(tab3.id))
+			let cellPinned: SidebarTabCellView = try cell(for: .tab(pinned.id))
+			let folderCell: SidebarFolderCellView = try cell(for: .folder(folder.id))
+
+			// Place sentinels that `configure(...)` overwrites whenever a cell actually re-renders.
+			func armSentinels() {
+				for c in [cell1, cell2, cell3, cellPinned] { c.toolTip = "untouched" }
+				folderCell.collapseIconView?.image = nil
+			}
+
+			// Updating tab1's title reconfigures ONLY cell1.
+			armSentinels()
+			store.updateTabTitle(tab1.id, title: "One Updated")
+			#expect(await eventually { cell1.toolTip == "One Updated\nhttps://one.example" })
+			try await Task.sleep(for: .milliseconds(50))
+			#expect(cell2.toolTip == "untouched")
+			#expect(cell3.toolTip == "untouched")
+			#expect(cellPinned.toolTip == "untouched")
+			#expect(folderCell.collapseIconView?.image == nil)
+
+			// Switching active tab (same outline structure) reconfigures ONLY the deselected & newly selected rows.
+			#expect(store.activeTabID == tab3.id)
+			armSentinels()
+			store.selectTab(tab2.id)
+			#expect(await eventually {
+				cell2.toolTip == "Two\nhttps://two.example" && cell3.toolTip == "Three\nhttps://three.example"
+			})
+			try await Task.sleep(for: .milliseconds(50))
+			#expect(cell1.toolTip == "untouched")
+			#expect(cellPinned.toolTip == "untouched")
+			#expect(folderCell.collapseIconView?.image == nil)
+		}
 	}
 }
 
@@ -1907,10 +1974,4 @@ private final class MockDraggingInfo: NSObject, @MainActor NSDraggingInfo {
 	func enumerateDraggingItems(options _: NSDraggingItemEnumerationOptions, for _: NSView?, classes _: [AnyClass], searchOptions _: [NSPasteboard.ReadingOptionKey: Any], using _: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
 	var springLoadingHighlight: NSSpringLoadingHighlight { .none }
 	func resetSpringLoading() {}
-}
-
-private extension NSView {
-	var recursiveSubviews: [NSView] {
-		subviews + subviews.flatMap(\.recursiveSubviews)
-	}
 }

@@ -100,6 +100,7 @@ final class FavoritesGridView: NSView {
 	) {
 		lastPalette = palette
 		guard !tabs.isEmpty else {
+			guard !tiles.isEmpty || isDragActive || isDropTargeted || !isHidden else { return }
 			if !tiles.isEmpty {
 				tiles.removeAll(); stackView.clearArrangedSubviews()
 			}

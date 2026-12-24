@@ -279,6 +279,36 @@ extension LiveSuite {
 			}
 		}
 
+		@Test func `Startup processes pending main queue work between extension loads`() async throws {
+			try await withTempDirectory("mosaic-ext-start") { root in
+				let profileID = try await ExtensionHarness.seededProfileID()
+				let storage = root.appending(path: "storage")
+				let source = root.appending(path: "source")
+				try ExtensionHarness.writeFiles([
+					"manifest.json": #"{"manifest_version":3,"name":"Fixture","version":"1.0","description":"Test"}"#,
+				], to: source)
+				let seeder = ExtensionManager(storageRoot: storage, dataStoreProvider: { _ in .nonPersistent() })
+				for _ in 0..<2 {
+					_ = try await seeder.installUnpacked(from: source, profileID: profileID)
+				}
+				seeder.stop()
+
+				let manager = ExtensionManager(storageRoot: storage)
+				defer { manager.stop() }
+				var loadedCount: Int?
+				manager.dataStoreProvider = { [weak manager] _ in
+					DispatchQueue.main.async {
+						loadedCount = manager?.controller(for: profileID).extensionContexts.count
+					}
+					return .nonPersistent()
+				}
+
+				await manager.ensureStarted(profileID: profileID)
+				#expect(loadedCount == 1)
+				#expect(manager.controller(for: profileID).extensionContexts.count == 2)
+			}
+		}
+
 		@Test func `ExtensionManager starts profile controllers lazily and counts injected content_scripts weight`() async throws {
 			#expect(ExtensionManager.injectedContentCount(in: [:]) == 0)
 			#expect(ExtensionManager.injectedContentCount(in: [
@@ -594,6 +624,191 @@ extension LiveSuite {
 				#expect(await eventually(timeout: .seconds(10)) { openedURLs.filter { $0 == "https://events.example/fresh-boot" }.count == 2 })
 				try await Task.sleep(for: .milliseconds(300))
 				#expect(openedURLs.filter { $0 == "https://events.example/fresh-installed-install" }.count == 1)
+			}
+		}
+
+		@Test func `Content-script cleanup shim preserves live messaging, honors bfcache, migrates existing bundles, and releases discarded-frame listeners`() async throws {
+			let parentHTML = """
+			<!doctype html><html><head><title>Waiting</title></head><body>
+			<iframe id="f"></iframe>
+			<script>
+			const f = document.getElementById('f');
+			let count = 0;
+			let total = 0;
+			window.__startFrames = (n) => {
+			  total = n;
+			  count = 0;
+			  document.title = 'Running';
+			  f.onload = () => {
+			    if (f.contentDocument.documentElement.dataset.csReady !== '1') {
+			      document.title = 'Missing';
+			      return;
+			    }
+			    if (++count >= total) {
+			      f.remove();
+			      document.title = 'FramesDone';
+			    } else {
+			      f.src = '/child?n=' + count;
+			    }
+			  };
+			  f.src = '/child?n=0';
+			};
+			</script></body></html>
+			"""
+			let childHTML = "<!doctype html><html><body>Child frame</body></html>"
+			let server = try await LoopbackHTTPServer.start { req in
+				let body = req.path.hasPrefix("/child") ? childHTML : parentHTML
+				return LoopbackHTTPServer.response(extraHeaders: ["Cache-Control: no-store"], body: body)
+			}
+			defer { server.stop() }
+
+			let profileID = try await ExtensionHarness.seededProfileID()
+			let tabID = UUID()
+			let host = TestExtensionTabHost(profileID: profileID, tabID: tabID)
+			let dataStore = WKWebsiteDataStore.nonPersistent()
+
+			// 1. Verify live messaging (top + iframe), manual removal, bfcache preservation, and non-persisted pagehide cleanup.
+			try await ExtensionHarness.withUnpacked(files: [
+				"manifest.json": """
+				{
+				  "manifest_version": 3, "name": "CS Cleanup Live", "version": "1.0.0", "description": "test",
+				  "background": { "service_worker": "bg.js" },
+				  "content_scripts": [{ "matches": ["http://127.0.0.1/*"], "all_frames": true, "run_at": "document_end", "js": ["cs.js"] }],
+				  "host_permissions": ["http://127.0.0.1/*"]
+				}
+				""",
+				"bg.js": """
+				chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+				  if (msg.ping) {
+				    chrome.tabs.sendMessage(sender.tab.id, { echo: msg.ping }, { frameId: sender.frameId }, (reply) => {
+				      sendResponse({ echoed: reply?.echoed ?? null, err: chrome.runtime.lastError?.message ?? null });
+				    });
+				    return true;
+				  }
+				});
+				""",
+				"cs.js": """
+				(() => {
+				  const isTop = window === window.top;
+				  const buf = new Uint8Array(2 * 1024 * 1024).fill(7);
+				  const onMsg = (msg, _sender, sendResponse) => {
+				    if (msg.echo) sendResponse({ echoed: msg.echo + ':' + buf[0] });
+				  };
+				  chrome.runtime.onMessage.addListener(onMsg);
+
+				  if (isTop) {
+				    const manualFn = () => {};
+				    chrome.runtime.onMessage.addListener(manualFn);
+				    const hadBefore = chrome.runtime.onMessage.hasListener(manualFn);
+				    browser.runtime.onMessage.removeListener(manualFn);
+				    const hadAfter = chrome.runtime.onMessage.hasListener(manualFn);
+
+				    // Persisted pagehide (bfcache) must keep active listeners intact.
+				    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+				    const keptOnBfcache = chrome.runtime.onMessage.hasListener(onMsg);
+
+				    chrome.runtime.sendMessage({ ping: 'top' }, (res) => {
+				      document.documentElement.dataset.topCheck = JSON.stringify({
+				        hadBefore, hadAfter, keptOnBfcache, echoed: res?.echoed, err: res?.err
+				      });
+				    });
+				  } else {
+				    // Child frame: record whether non-persisted pagehide removed onMsg.
+				    window.addEventListener('pagehide', (ev) => {
+				      if (!ev.persisted) {
+				        try { window.top.document.documentElement.dataset.childHasAfterHide = String(chrome.runtime.onMessage.hasListener(onMsg)); } catch {}
+				      }
+				    });
+				    chrome.runtime.sendMessage({ ping: 'child' }, (res) => {
+				      if (res?.echoed === 'child:7') {
+				        try { window.top.document.documentElement.dataset.childEchoed = res.echoed; } catch {}
+				      }
+				    });
+				    document.documentElement.dataset.csReady = '1';
+				  }
+				})();
+				""",
+			], dataStore: dataStore, browserHost: host) { ext in
+				let ctx = try #require(ext.wkContext)
+				try await ctx.loadBackgroundContent()
+
+				let cfg = WKWebViewConfiguration()
+				cfg.websiteDataStore = dataStore
+				cfg.webExtensionController = ext.controller
+				let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 600, height: 400), configuration: cfg)
+				let win = KeyTestWindow(contentRect: wv.frame, styleMask: [.titled], backing: .buffered, defer: false)
+				win.isReleasedWhenClosed = false
+				win.contentView = wv
+				win.orderFront(nil)
+				defer { win.close() }
+				host.webViews[tabID] = wv
+
+				wv.load(URLRequest(url: server.url("/")))
+				#expect(await eventually(timeout: .seconds(15)) {
+					let raw = (try? await wv.js("document.documentElement.dataset.topCheck")) as String?
+					return raw != nil
+				})
+				let topJSON = try #require((try await wv.js("document.documentElement.dataset.topCheck")) as String?)
+				let topDict = try #require(try JSONSerialization.jsonObject(with: Data(topJSON.utf8)) as? [String: Any])
+				#expect(topDict["hadBefore"] as? Bool == true)
+				#expect(topDict["hadAfter"] as? Bool == false)
+				#expect(topDict["keptOnBfcache"] as? Bool == true)
+				#expect(topDict["echoed"] as? String == "top:7")
+
+				// Run 80 successive child iframes (160 MiB of 2 MiB buffers if retained) and remove the iframe.
+				_ = try await wv.js("window.__startFrames(80); true;") as Bool?
+				#expect(await eventually(timeout: .seconds(45)) { wv.title == "FramesDone" || wv.title == "Missing" })
+				#expect(wv.title == "FramesDone")
+				#expect((try await wv.js("document.documentElement.dataset.childEchoed")) as String? == "child:7")
+				#expect((try await wv.js("document.documentElement.dataset.childHasAfterHide")) as String? == "false")
+
+				// Verify WebContent physical footprint stays low instead of retaining ~160+ MiB of discarded iframe buffers.
+				try await Task.sleep(for: .seconds(2))
+				let pid = wv.webProcessPID
+				#expect(pid > 0)
+				let footprintBytes = TabLifecycleManager.physicalFootprintBytes(for: pid)
+				#expect(footprintBytes > 0)
+				let footprintMiB = Double(footprintBytes) / 1_048_576.0
+				#expect(footprintMiB < 120.0, "Expected cleaned WebContent footprint < 120 MiB, got \(footprintMiB) MiB")
+			}
+
+			// 2. Verify pre-existing already-installed bundle without shim gets migrated on ExtensionManager startup.
+			try await withTempDirectory("mosaic-legacy-cs-live") { tempRoot in
+				let storage = tempRoot.appending(path: "storage", directoryHint: .isDirectory)
+				let legacyProfileID = try await ExtensionHarness.seededProfileID()
+				let sourceDir = tempRoot.appending(path: "src", directoryHint: .isDirectory)
+				try ExtensionHarness.writeFiles([
+					"manifest.json": #"{"manifest_version":3,"name":"Legacy Migrate","version":"1.0","content_scripts":[{"matches":["http://127.0.0.1/*"],"all_frames":true,"js":["c.js"]}]}"#,
+					"c.js": "document.documentElement.dataset.cleaned = String(Boolean(globalThis.__mosaicContentCleanupInstalled));",
+				], to: sourceDir)
+
+				let seeder = ExtensionManager(storageRoot: storage, notifications: TestNotificationClient())
+				seeder.dataStoreProvider = { _ in .nonPersistent() }
+				let record = try await seeder.installUnpacked(from: sourceDir, profileID: legacyProfileID)
+				seeder.stop()
+
+				// Strip the shim from disk to simulate an extension installed before this fix shipped.
+				let installedDir = storage.appending(path: record.folderName, directoryHint: .isDirectory)
+				try? FileManager.default.removeItem(at: installedDir.appending(path: ExtensionCompatScript.contentCleanupFilename))
+				try Data(#"{"manifest_version":3,"name":"Legacy Migrate","version":"1.0","content_scripts":[{"matches":["http://127.0.0.1/*"],"all_frames":true,"js":["c.js"]}]}"#.utf8)
+					.write(to: installedDir.appending(path: "manifest.json"))
+
+				let freshStore = WKWebsiteDataStore.nonPersistent()
+				let mgr = ExtensionManager(storageRoot: storage, notifications: TestNotificationClient())
+				mgr.dataStoreProvider = { _ in freshStore }
+				defer { mgr.stop() }
+				let ctrl = mgr.controller(for: legacyProfileID)
+				await mgr.ensureStarted(profileID: legacyProfileID)
+				await mgr.ensureExtensionsLoaded(for: server.url("/child"), profileID: legacyProfileID, isPrivate: false)
+
+				let cfg = WKWebViewConfiguration()
+				cfg.websiteDataStore = freshStore
+				cfg.webExtensionController = ctrl
+				let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 200, height: 150), configuration: cfg)
+				wv.load(URLRequest(url: server.url("/child")))
+				#expect(await eventually(timeout: .seconds(15)) {
+					((try? await wv.js("document.documentElement.dataset.cleaned")) as String?) == "true"
+				})
 			}
 		}
 	}

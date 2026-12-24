@@ -209,7 +209,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	func notifyTabActivated(_ tabID: UUID, previousTabID: UUID?, profileID: UUID) {
 		windowRegistry.notifyTabActivated(tabID, previousTabID: previousTabID, profileID: profileID)
 		actionRevision &+= 1
-		if installed.contains(where: { $0.profileID == profileID && $0.isEnabled && $0.isPinned }) {
+		if !activeExtensions(for: profileID, matching: \.isPinned).isEmpty {
 			pinnedActionRevision &+= 1
 		}
 	}
@@ -248,11 +248,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		let dataStore = dataStoreProvider(profileID)
 		let config: WKWebExtensionController.Configuration = dataStore.isPersistent ? .init(identifier: profileID) : .nonPersistent()
 		config.defaultWebsiteDataStore = dataStore
-		let webConfig = WKWebViewConfiguration()
-		webConfig.writingToolsBehavior = .none
-		webConfig.websiteDataStore = dataStore
-		webConfig.userContentController = WKUserContentController()
-		config.webViewConfiguration = webConfig
+		config.webViewConfiguration = MosaicCreateExtensionWebViewConfiguration(dataStore)
 		let controller = WKWebExtensionController(configuration: config)
 		controller.delegate = self
 		profiles[profileID, default: ProfileRuntime()].controller = controller
@@ -268,7 +264,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	static func injectedContentCount(in manifest: [String: Any]) -> Int {
 		guard let scripts = manifest["content_scripts"] as? [[String: Any]] else { return 0 }
 		return scripts.reduce(0) { total, entry in
-			total + ((entry["css"] as? [Any])?.count ?? 0) + ((entry["js"] as? [Any])?.count ?? 0)
+			let jsCount = (entry["js"] as? [Any])?.count { ($0 as? String) != ExtensionCompatScript.contentCleanupFilename } ?? 0
+			return total + ((entry["css"] as? [Any])?.count ?? 0) + jsCount
 		}
 	}
 
@@ -322,61 +319,51 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		}
 	}
 
-	@discardableResult
-	private func attach(_ records: some Sequence<InstalledExtension>, profileID: UUID) -> Int {
-		let candidates: [(InstalledExtension, WKWebExtension)] = records.compactMap { record in
+	private func prepareAttachments(_ records: some Sequence<InstalledExtension>, profileID: UUID) -> [UUID] {
+		let candidates: [(id: UUID, weight: Int)] = records.compactMap { record in
 			guard runtimes[record.id]?.context == nil,
 			      installed[id: record.id]?.isEnabled == true,
 			      let ext = runtimes[record.id]?.webExtension else { return nil }
-			return (record, ext)
+			return (record.id, Self.injectedContentCount(in: ext.manifest))
 		}
-		guard !candidates.isEmpty else { return 0 }
-		// Load content-script-heavy extensions first so later-spawning background processes
-		// receive prior scripts/styles in one WebPageCreationParameters IPC instead of individual updates.
-		let sorted = candidates.sorted { Self.injectedContentCount(in: $0.1.manifest) > Self.injectedContentCount(in: $1.1.manifest) }
+		guard !candidates.isEmpty else { return [] }
 		_ = controller(for: profileID)
 		syncCompatUserScripts(for: profileID)
-		var loadedCount = 0
-		for (record, ext) in sorted {
-			do {
-				runtimeErrors.removeValue(forKey: record.id)
-				try attachWebExtension(ext, for: record, syncCompat: false)
-				loadedCount += 1
-			} catch {
-				runtimeErrors[record.id] = error.localizedDescription
-				logger.error("Failed to load extension \(record.name): \(error.localizedDescription)")
-			}
-		}
-		return loadedCount
+		// Load large script sets first. WebKit can then send them together to each new process.
+		return candidates.sorted { $0.weight > $1.weight }.map(\.id)
 	}
 
 	@discardableResult
-	private func activateMatchingLiveTabs(for records: some Sequence<InstalledExtension>, profileID: UUID) -> (loaded: Int, deferred: Int) {
-		var liveURLs: [(url: URL, isPrivate: Bool)]?
-		var toAttach: [InstalledExtension] = []
-		var deferredCount = 0
-		for record in records where runtimes[record.id]?.context == nil && installed[id: record.id]?.isEnabled == true && runtimes[record.id]?.webExtension != nil {
-			if let lazyPatterns = cachedStaticMetadata(for: record.id)?.lazyPatterns {
-				let urls = liveURLs ?? {
-					let current = windowRegistry.liveURLs(for: profileID)
-					liveURLs = current
-					return current
-				}()
-				if !urls.contains(where: { matchesActivationURL($0.url, isPrivate: $0.isPrivate, for: record, lazyPatterns: lazyPatterns) }) {
-					deferredCount += 1
-					continue
-				}
-			}
-			toAttach.append(record)
+	private func attach(_ id: UUID, syncCompat: Bool = true) -> Bool {
+		guard let record = installed[id: id], record.isEnabled,
+		      runtimes[id]?.context == nil, let ext = runtimes[id]?.webExtension else { return false }
+		do {
+			runtimeErrors.removeValue(forKey: id)
+			try attachWebExtension(ext, for: record, syncCompat: syncCompat)
+			return true
+		} catch {
+			runtimeErrors[id] = error.localizedDescription
+			logger.error("Failed to load extension \(record.name): \(error.localizedDescription)")
+			return false
 		}
-		return (attach(toAttach, profileID: profileID), deferredCount)
+	}
+
+	private func matchesLiveTabs(_ record: InstalledExtension, urls: [(url: URL, isPrivate: Bool)]) -> Bool {
+		guard let patterns = cachedStaticMetadata(for: record.id)?.lazyPatterns else { return true }
+		return urls.contains { matchesActivationURL($0.url, isPrivate: $0.isPrivate, for: record, lazyPatterns: patterns) }
+	}
+
+	@discardableResult
+	private func activateIfNeeded(_ record: InstalledExtension) -> Bool {
+		guard matchesLiveTabs(record, urls: windowRegistry.liveURLs(for: record.profileID)) else { return false }
+		return attach(record.id)
 	}
 
 	private func activateCachedExtension(_ extensionID: UUID, profileID: UUID) -> WKWebExtensionContext? {
 		let (controllerPID, privWin) = windowRegistry.resolveProfile(profileID)
 		guard let record = installed[id: extensionID], record.profileID == controllerPID, record.isEnabled,
 		      privWin == nil || record.allowInPrivate else { return nil }
-		if runtimes[extensionID]?.context == nil, attach([record], profileID: controllerPID) > 0 {
+		if attach(extensionID) {
 			bumpAllRevisions()
 		}
 		guard let ctx = activeContext(for: extensionID, profileID: profileID) else { return nil }
@@ -393,11 +380,20 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		}
 		let task = Task { @MainActor [weak self] in
 			guard let self else { return }
-			defer { self.profiles[profileID]?.startState = .started }
 			let pending = enabled.filter { runtimes[$0.id]?.context == nil }
 			await loadBundles(for: pending)
 			guard !Task.isCancelled else { return }
-			let (_, deferred) = activateMatchingLiveTabs(for: pending, profileID: profileID)
+			let urls = windowRegistry.liveURLs(for: profileID)
+			let candidates = pending.filter { matchesLiveTabs($0, urls: urls) }
+			let deferred = pending.count - candidates.count
+			let ids = prepareAttachments(candidates, profileID: profileID)
+			for (index, id) in ids.enumerated() {
+				// Let WebKit process launch replies between synchronous loads.
+				if index > 0 { await Task.yield() }
+				guard !Task.isCancelled else { return }
+				attach(id, syncCompat: false)
+			}
+			profiles[profileID]?.startState = .started
 			bumpAllRevisions()
 			if deferred > 0 {
 				logger.info("Deferred \(deferred) site-specific extension(s) for lazy on-demand loading")
@@ -423,7 +419,10 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 			record.profileID == controllerPID && record.isEnabled && runtimes[record.id]?.context == nil
 				&& matchesActivationURL(url, isPrivate: effectivePrivate, for: record, lazyPatterns: cachedStaticMetadata(for: record.id)?.lazyPatterns)
 		}
-		let count = attach(toLoad, profileID: controllerPID)
+		var count = 0
+		for id in prepareAttachments(toLoad, profileID: controllerPID) {
+			if attach(id, syncCompat: false) { count += 1 }
+		}
 		if count > 0 {
 			bumpAllRevisions()
 			logger.info("Lazily loaded \(count) site-specific extension(s) for \(url.normalizedHost ?? "page", privacy: .public)")
@@ -466,7 +465,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 				return urls
 			}()
 			let hasVisibleSidebar = active.sidebars.allObjects.contains { ($0.viewController?.view ?? $0.webView)?.window != nil }
-			let stillNeeded = record.id == shownPopupID || hasVisibleSidebar || liveURLs.contains {
+			let hasOpenPort = nativeMessaging.hasOpenPort(for: record.id)
+			let stillNeeded = record.id == shownPopupID || hasVisibleSidebar || hasOpenPort || liveURLs.contains {
 				matchesActivationURL($0.url, isPrivate: $0.isPrivate, for: record, lazyPatterns: lazyPatterns)
 			}
 			if stillNeeded {
@@ -542,7 +542,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 			   let current = installed[id: extensionID], current.isEnabled
 			{
 				await loadBundles(for: [current])
-				activateMatchingLiveTabs(for: [current], profileID: current.profileID)
+				activateIfNeeded(current)
 			}
 		} else {
 			unloadFromController(extensionID)
@@ -560,7 +560,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		if let ctx = runtimes[extensionID]?.context {
 			ctx.hasAccessToPrivateData = allow
 		} else if allow, let record = installed[id: extensionID], profiles[record.profileID]?.isActive == true,
-		          activateMatchingLiveTabs(for: [record], profileID: record.profileID).loaded > 0
+		          activateIfNeeded(record)
 		{
 			bumpAllRevisions()
 		}
@@ -574,7 +574,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		if let context = runtimes[extensionID]?.context {
 			applySiteAccessPolicy(policy, to: context)
 		} else if let record = installed[id: extensionID], profiles[record.profileID]?.isActive == true,
-		          activateMatchingLiveTabs(for: [record], profileID: record.profileID).loaded > 0
+		          activateIfNeeded(record)
 		{
 			bumpAllRevisions()
 		}
@@ -815,12 +815,10 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	// MARK: - Loading & Unloading
 
 	private static func loadExtensionBundle(for record: InstalledExtension, at dirURL: URL) async throws -> WKWebExtension {
-		if record.manifestMeta.needsCompatBridge {
-			let perms = Set(record.manifestMeta.compatPermissions)
-			await Task.detached(priority: .utility) {
-				try? ExtensionCompatScript.writeCompatScript(in: dirURL, permissions: perms, suppressInstall: true)
-			}.value
-		}
+		let metadata = record.manifestMeta
+		await Task.detached(priority: .utility) {
+			try? ManifestNormalizer.prepareBundleForLoad(at: dirURL, metadata: metadata)
+		}.value
 		return try await WKWebExtension(resourceBaseURL: dirURL)
 	}
 

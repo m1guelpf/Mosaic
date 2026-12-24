@@ -95,9 +95,16 @@ final class NativeMessagingBridge {
 
 	private struct Session {
 		let extensionID: UUID
-		let port: WKWebExtension.MessagePort? // Retained strongly because WebKit does not retain MessagePort across async messages.
 		let process: NativeMessagingProcess
-		let onDisconnect: @MainActor () -> Void
+		weak var port: WKWebExtension.MessagePort?
+		var request: CheckedContinuation<SendableBox, any Error>?
+	}
+
+	// WebKit can release the disconnect handler without calling it on runtime.reload().
+	@MainActor private final class PortLifetime {
+		let end: () -> Void
+		init(_ end: @escaping () -> Void) { self.end = end }
+		isolated deinit { end() }
 	}
 
 	var searchDirectories: [URL]
@@ -117,6 +124,10 @@ final class NativeMessagingBridge {
 
 	var activeProcessIDs: [pid_t] {
 		sessions.values.compactMap { let pid = $0.process.currentPID; return pid > 0 ? pid : nil }
+	}
+
+	func hasOpenPort(for extensionID: UUID) -> Bool {
+		sessions.values.contains { $0.extensionID == extensionID && $0.port?.isDisconnected == false }
 	}
 
 	init(
@@ -189,139 +200,52 @@ final class NativeMessagingBridge {
 
 	func sendOneShot(jsonObject: Any, extensionID: UUID, hostName: String, chromeID: String) async throws -> Any {
 		let frame = try NativeMessagingFraming.encodeFrame(jsonObject: jsonObject)
-		let dirs = searchDirectories
-		return try await runOneShot(
-			frame: frame, extensionID: extensionID, chromeID: chromeID,
-			resolve: { try Self.resolveHost(named: hostName, chromeID: chromeID, in: dirs) },
-			transform: { try SendableBox(value: NativeMessagingFraming.decodeJSON($0)) }
-		).value
-	}
-
-	func sendOneShot(frame: Data, extensionID: UUID, manifest: NativeMessagingHostManifest, chromeID: String) async throws -> Data {
-		let box = try await runOneShot(
-			frame: frame, extensionID: extensionID, chromeID: chromeID,
-			resolve: { manifest }, transform: { SendableBox(value: $0) }
-		)
-		guard let data = box.value as? Data else { throw NativeMessagingError.invalidMessage }
-		return data
-	}
-
-	private func runOneShot(
-		frame: Data, extensionID: UUID, chromeID: String,
-		resolve: @escaping @Sendable () throws -> NativeMessagingHostManifest,
-		transform: @escaping @Sendable (Data) throws -> SendableBox
-	) async throws -> SendableBox {
-		try checkCapacity(for: extensionID)
-		let sessionID = UUID()
-		let cancelBox = Mutex<(cancelled: Bool, handler: (@MainActor @Sendable () -> Void)?)>((false, nil))
-		return try await withTaskCancellationHandler {
-			try await withCheckedThrowingContinuation { continuation in
-				var finished = false, process: NativeMessagingProcess?
-				let finish: @MainActor @Sendable (Result<SendableBox, any Error>) -> Void = { [weak self] result in
-					guard !finished else { return }
-					finished = true
-					cancelBox.withLock { $0.handler = nil }
-					let immediate = if case .failure(_ as CancellationError) = result {
-						true
-					} else {
-						false
-					}
-					if let self {
-						if let removed = self.sessions.removeValue(forKey: sessionID) {
-							self.trackStopping(removed.process, immediate: immediate)
-						}
-					} else {
-						process?.stop(immediate: true)
-					}
-					continuation.resume(with: result)
-				}
-				let cancelled = cancelBox.withLock { s -> Bool in
-					if s.cancelled {
-						return true
-					}
-					s.handler = { finish(.failure(CancellationError())) }
-					return false
-				}
-				if cancelled || Task.isCancelled {
-					finish(.failure(CancellationError())); return
-				}
-
-				let proc = makeProcess(
-					chromeID: chromeID, resolve: resolve, transform: transform,
-					onFrames: {
-						if let first = $0.first {
-							finish(.success(first))
-						}
-					},
-					onClose: { finish(.failure($0 ?? NativeMessagingError.hostExitedWithoutReply)) }
-				)
-				process = proc
-				sessions[sessionID] = Session(extensionID: extensionID, port: nil, process: proc) { finish(.failure(NativeMessagingError.hostExitedWithoutReply)) }
-				proc.write(frame, closeAfterWrite: true)
-				proc.start()
+		let id = UUID()
+		let result: SendableBox = try await withTaskCancellationHandler {
+			try Task.checkCancellation()
+			try checkCapacity(for: extensionID)
+			return try await withCheckedThrowingContinuation { reply in
+				let process = makeProcess(id, hostName: hostName, chromeID: chromeID)
+				sessions[id] = Session(extensionID: extensionID, process: process, request: reply)
+				process.write(frame, closeAfterWrite: true)
+				process.start()
 			}
 		} onCancel: {
-			if let handler = cancelBox.withLock({ s -> (@MainActor @Sendable () -> Void)? in s.cancelled = true; defer { s.handler = nil }; return s.handler }) {
-				Task { @MainActor in handler() }
+			Task { @MainActor [weak self] in
+				self?.finish(id, error: CancellationError(), immediate: true)
 			}
 		}
+		return result.value
 	}
 
 	func connect(
 		port: WKWebExtension.MessagePort, extensionID: UUID, hostName: String, chromeID: String,
 		completionHandler: @escaping ((any Error)?) -> Void
 	) {
+		guard !port.isDisconnected else { completionHandler(nil); return }
 		do { try checkCapacity(for: extensionID) }
 		catch { completionHandler(error); return }
-		guard !port.isDisconnected else { completionHandler(nil); return }
 
-		let sessionID = UUID(), dirs = searchDirectories
-		let teardown: @MainActor (WKWebExtension.MessagePort?, (any Error)?) -> Void = { [weak self] port, error in
-			if let removed = self?.sessions.removeValue(forKey: sessionID) {
-				self?.trackStopping(removed.process, immediate: false)
-			}
-			port?.closeSafely(error: error)
-		}
-		let proc = makeProcess(
-			chromeID: chromeID,
-			resolve: { try Self.resolveHost(named: hostName, chromeID: chromeID, in: dirs) },
-			transform: { try SendableBox(value: NativeMessagingFraming.decodeJSON($0)) },
-			onFrames: { [weak port] frames in
-				guard let port, !port.isDisconnected else { teardown(port, nil); return }
-				for box in frames {
-					port.sendMessage(box.value) { [weak port] sendError in
-						if sendError != nil {
-							Task {
-								@MainActor in if let port, port.isDisconnected {
-									teardown(port, nil)
-								}
-							}
-						}
-					}
-				}
-			},
-			onClose: { [weak port] error in teardown(port, error) }
-		)
-		sessions[sessionID] = Session(extensionID: extensionID, port: port, process: proc) { [weak port] in port?.closeSafely() }
-		// Install handlers and complete synchronously so WebKit registers the native port before same-tick
-		// JS `postMessage` calls arrive; `proc` buffers writes until its off-MainActor launch completes.
-		port.messageHandler = { [weak self, weak proc] message, error in
-			guard error == nil, let message, let proc else { return }
-			do { try proc.write(NativeMessagingFraming.encodeFrame(jsonObject: message), closeAfterWrite: false) }
+		let id = UUID()
+		let process = makeProcess(id, hostName: hostName, chromeID: chromeID)
+		sessions[id] = Session(extensionID: extensionID, process: process, port: port)
+		// WebKit can send a message before the host starts. The process buffers early writes.
+		port.messageHandler = { [weak self, weak process] message, error in
+			guard error == nil, let message, let process else { return }
+			do { try process.write(NativeMessagingFraming.encodeFrame(jsonObject: message), closeAfterWrite: false) }
 			catch { self?.logger.debug("Dropped invalid outgoing native message: \(error.localizedDescription, privacy: .public)") }
 		}
-		port.disconnectHandler = { [weak port] _ in teardown(port, nil) }
+		let lifetime = PortLifetime { [weak self] in self?.finish(id) }
+		port.disconnectHandler = { _ in lifetime.end() }
 		completionHandler(nil)
-		proc.start()
+		process.start()
 	}
 
 	// MARK: - Teardown & Reaping
 
 	func disconnectAll(for extensionID: UUID? = nil, immediate: Bool = false) {
 		for (id, session) in sessions where extensionID == nil || session.extensionID == extensionID {
-			sessions.removeValue(forKey: id)
-			trackStopping(session.process, immediate: immediate)
-			session.onDisconnect()
+			finish(id, immediate: immediate)
 		}
 		if extensionID == nil, immediate {
 			terminating.values.forEach { $0.stop(immediate: true) }
@@ -337,16 +261,14 @@ final class NativeMessagingBridge {
 		}
 	}
 
-	private func makeProcess(
-		chromeID: String,
-		resolve: @escaping @Sendable () throws -> NativeMessagingHostManifest,
-		transform: @escaping @Sendable (Data) throws -> SendableBox,
-		onFrames: @escaping @MainActor @Sendable ([SendableBox]) -> Void,
-		onClose: @escaping @MainActor @Sendable ((any Error)?) -> Void
-	) -> NativeMessagingProcess {
+	private func makeProcess(_ id: UUID, hostName: String, chromeID: String) -> NativeMessagingProcess {
 		NativeMessagingProcess(
 			originArgument: Self.originString(for: chromeID), eofGrace: eofGrace, sigtermGrace: sigtermGrace,
-			resolve: resolve, transform: transform, onFrames: onFrames, onClose: onClose,
+			resolve: { [searchDirectories] in
+				try Self.resolveHost(named: hostName, chromeID: chromeID, in: searchDirectories)
+			},
+			onFrames: { [weak self] in self?.receive($0, for: id) },
+			onClose: { [weak self] in self?.finish(id, error: $0) },
 			onFinished: { [weak self] key in
 				self?.terminating.removeValue(forKey: key)
 				self?.notifyIfIdle()
@@ -354,14 +276,47 @@ final class NativeMessagingBridge {
 		)
 	}
 
-	private func checkCapacity(for extensionID: UUID) throws {
-		guard sessions.values.count(where: { $0.extensionID == extensionID }) < maxSessionsPerExtension,
-		      sessions.count < maxTotalSessions else { throw NativeMessagingError.tooManySessions }
+	private func receive(_ frames: [SendableBox], for id: UUID) {
+		guard let session = sessions[id] else { return }
+		if session.request != nil {
+			finish(id, reply: frames.first)
+			return
+		}
+		guard let port = session.port, !port.isDisconnected else { finish(id); return }
+		for frame in frames {
+			port.sendMessage(frame.value, completionHandler: nil)
+		}
 	}
 
-	private func trackStopping(_ process: NativeMessagingProcess, immediate: Bool) {
+	private func checkCapacity(for extensionID: UUID) throws {
+		let active = sessions.values.count { $0.extensionID == extensionID }
+		guard active < maxSessionsPerExtension, sessions.count < maxTotalSessions else {
+			let oneShots = sessions.values.count { $0.extensionID == extensionID && $0.request != nil }
+			logger.error("""
+			Native session limit extension=\(active)/\(self.maxSessionsPerExtension) \
+			ports=\(active - oneShots) oneShots=\(oneShots) total=\(self.sessions.count)/\(self.maxTotalSessions)
+			""")
+			throw NativeMessagingError.tooManySessions
+		}
+	}
+
+	private func finish(_ id: UUID, reply: SendableBox? = nil, error: (any Error)? = nil, immediate: Bool = false) {
+		guard let session = sessions.removeValue(forKey: id) else { return }
+		let process = session.process
 		terminating[ObjectIdentifier(process)] = process
 		process.stop(immediate: immediate)
+
+		if let request = session.request {
+			if let reply {
+				request.resume(returning: reply)
+			} else {
+				request.resume(throwing: error ?? NativeMessagingError.hostExitedWithoutReply)
+			}
+		} else if let port = session.port {
+			port.closeSafely(error: error)
+		} else {
+			logger.notice("WebKit released a native port without a disconnect callback")
+		}
 	}
 
 	private func waitForIdle(timeout: Duration) async {
@@ -415,7 +370,6 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 	private var procSource: (any DispatchSourceProcess)?
 	private var escalationTimer: DispatchWorkItem?
 
-	private var transform: (@Sendable (Data) throws -> SendableBox)?
 	private var onFrames: (@MainActor @Sendable ([SendableBox]) -> Void)?
 	private var onClose: (@MainActor @Sendable ((any Error)?) -> Void)?
 	private var onFinished: (@MainActor @Sendable (ObjectIdentifier) -> Void)?
@@ -427,13 +381,12 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 	init(
 		originArgument: String, eofGrace: Duration, sigtermGrace: Duration,
 		resolve: @escaping @Sendable () throws -> NativeMessagingHostManifest,
-		transform: @escaping @Sendable (Data) throws -> SendableBox,
 		onFrames: @escaping @MainActor @Sendable ([SendableBox]) -> Void,
 		onClose: @escaping @MainActor @Sendable ((any Error)?) -> Void,
 		onFinished: @escaping @MainActor @Sendable (ObjectIdentifier) -> Void
 	) {
 		self.originArgument = originArgument; self.eofGrace = eofGrace; self.sigtermGrace = sigtermGrace
-		self.resolve = resolve; self.transform = transform
+		self.resolve = resolve
 		self.onFrames = onFrames; self.onClose = onClose; self.onFinished = onFinished
 	}
 
@@ -563,10 +516,8 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 						readBuffer.append(base, count: n)
 						do {
 							let frames = try NativeMessagingFraming.drainFrames(from: &readBuffer)
-							if let transform {
-								for frame in frames {
-									try batch.append(transform(frame))
-								}
+							for frame in frames {
+								batch.append(SendableBox(value: try NativeMessagingFraming.decodeJSON(frame)))
 							}
 						} catch { readError = error; reachedEnd = true; return }
 					} else if n == 0 {
@@ -600,7 +551,7 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 
 	private func clearIO(notify: Bool, error: (any Error)?) {
 		let closeCallback = notify ? onClose : nil
-		transform = nil; onFrames = nil; onClose = nil
+		onFrames = nil; onClose = nil
 		readBuffer = Data()
 		if let rs = readSource {
 			readSource = nil; stdoutFD = -1; rs.setEventHandler {}; rs.cancel()

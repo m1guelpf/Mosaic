@@ -205,6 +205,85 @@ extension CoreSuite {
 			}
 		}
 
+		@Test @MainActor func `ManifestNormalizer prepends content-script cleanup shim to isolated JS entries and migrates existing bundles idempotently`() throws {
+			try withTempDirectory("mosaic-cs-cleanup") { root in
+				let cleanupFile = ExtensionCompatScript.contentCleanupFilename
+
+				// 1. Fresh normalization prepends shim only to isolated-world JS entries, leaving MAIN and CSS-only untouched.
+				let freshDir = root.appending(path: "fresh", directoryHint: .isDirectory)
+				try FileManager.default.createDirectory(at: freshDir, withIntermediateDirectories: true)
+				try Data("""
+				{
+				  "manifest_version": 3,
+				  "name": "Content Cleanup Sample",
+				  "version": "1.0.0",
+				  "content_scripts": [
+				    { "matches": ["<all_urls>"], "all_frames": true, "run_at": "document_start", "js": ["inline.js"] },
+				    { "matches": ["https://example.com/*"], "world": "ISOLATED", "js": ["iso.js"] },
+				    { "matches": ["https://example.com/*"], "world": "MAIN", "js": ["page.js"] },
+				    { "matches": ["https://example.com/*"], "css": ["style.css"] }
+				  ]
+				}
+				""".utf8).write(to: freshDir.appending(path: "manifest.json"))
+
+				_ = try ManifestNormalizer.normalizeDirectory(at: freshDir)
+				let freshJSON = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: freshDir.appending(path: "manifest.json"))) as? [String: Any])
+				let freshScripts = try #require(freshJSON["content_scripts"] as? [[String: Any]])
+				expectNoDifference(freshScripts[0]["js"] as? [String], [cleanupFile, "inline.js"])
+				expectNoDifference(freshScripts[1]["js"] as? [String], [cleanupFile, "iso.js"])
+				expectNoDifference(freshScripts[2]["js"] as? [String], ["page.js"])
+				#expect(freshScripts[3]["js"] == nil)
+				#expect(ExtensionManager.injectedContentCount(in: freshJSON) == 4)
+
+				let shimURL = freshDir.appending(path: cleanupFile)
+				let shimSource = try String(contentsOf: shimURL, encoding: .utf8)
+				#expect(shimSource.hasPrefix("// mosaic-sha256: ") && shimSource.contains("pagehide"))
+
+				// 2. Existing already-installed bundle without shim gets migrated on load and is idempotent on repeat calls.
+				let legacyDir = root.appending(path: "legacy", directoryHint: .isDirectory)
+				try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+				let legacyManifestURL = legacyDir.appending(path: "manifest.json")
+				try Data("""
+				{
+				  "manifest_version": 3,
+				  "name": "Legacy 1P-like",
+				  "version": "8.12.0",
+				  "content_scripts": [
+				    { "matches": ["<all_urls>"], "all_frames": true, "js": ["content.js"] }
+				  ]
+				}
+				""".utf8).write(to: legacyManifestURL)
+
+				try ManifestNormalizer.prepareBundleForLoad(at: legacyDir)
+				let legacyJSON = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: legacyManifestURL)) as? [String: Any])
+				expectNoDifference((legacyJSON["content_scripts"] as? [[String: Any]])?.first?["js"] as? [String], [cleanupFile, "content.js"])
+				#expect(FileManager.default.fileExists(atPath: legacyDir.appending(path: cleanupFile).path))
+
+				let migratedManifestData = try Data(contentsOf: legacyManifestURL)
+				let manifestMTime = try FileManager.default.attributesOfItem(atPath: legacyManifestURL.path)[.modificationDate] as? Date
+				try ManifestNormalizer.prepareBundleForLoad(at: legacyDir)
+				#expect(try Data(contentsOf: legacyManifestURL) == migratedManifestData)
+				#expect(try FileManager.default.attributesOfItem(atPath: legacyManifestURL.path)[.modificationDate] as? Date == manifestMTime)
+
+				// 3. MAIN-world-only bundle does not write the cleanup shim.
+				let mainOnlyDir = root.appending(path: "main-only", directoryHint: .isDirectory)
+				try FileManager.default.createDirectory(at: mainOnlyDir, withIntermediateDirectories: true)
+				try Data("""
+				{
+				  "manifest_version": 3,
+				  "name": "Main Only",
+				  "version": "1.0.0",
+				  "content_scripts": [
+				    { "matches": ["<all_urls>"], "world": "MAIN", "js": ["main.js"] }
+				  ]
+				}
+				""".utf8).write(to: mainOnlyDir.appending(path: "manifest.json"))
+
+				_ = try ManifestNormalizer.normalizeDirectory(at: mainOnlyDir)
+				#expect(!FileManager.default.fileExists(atPath: mainOnlyDir.appending(path: cleanupFile).path))
+			}
+		}
+
 		@Test(arguments: [
 			("github.com", "*://github.com/*"),
 			("https://store.steampowered.com/app/1", "https://store.steampowered.com/app/1"),
