@@ -351,7 +351,7 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 		closeActivePopover()
 		addressBarLabel.bindTranslation(to: nil)
 		dismissCommandPalette(restoreFocus: false)
-		findBar.dismiss()
+		pageOverlay.retarget(nil)
 		observations.removeAll()
 		detachDelegateOnce(closing: !canTransfer)
 		if canTransfer {
@@ -455,9 +455,7 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 	override func cancelOperation(_ sender: Any?) {
 		if isCommandPaletteVisible {
 			cancelCommandPalette()
-		} else if findBar.isVisible {
-			findBar.dismiss()
-		} else {
+		} else if !pageOverlay.findBar.dismiss() {
 			window?.performClose(sender)
 		}
 	}

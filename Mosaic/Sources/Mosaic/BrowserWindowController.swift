@@ -22,7 +22,6 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 	let backgroundView = SpaceTintBackgroundView()
 	let viewportView = ConcentricViewportView()
 	let pageOverlay = PageOverlayView()
-	let findBar = FindBarView()
 	private var _commandPalette: CommandPaletteController?
 	private(set) var toastView: ToastView?
 	private var trafficLightAppearance: NSAppearance?
@@ -64,8 +63,8 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 		nil
 	}
 
-	var activeTargetFindBar: FindBarView? {
-		findBar
+	var activePageOverlay: PageOverlayView {
+		pageOverlay
 	}
 
 	var activeTargetStore: BrowserStore? {
@@ -244,6 +243,10 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 		handlePageAction(action, sender: sender)
 	}
 
+	override func cancelOperation(_: Any?) {
+		activePageOverlay.findBar.dismiss()
+	}
+
 	func handlePageAction(_ action: PageAction, sender _: Any?) {
 		switch action {
 			case .reload: activeTargetWebView?.reload()
@@ -257,9 +260,9 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 			case .goForward: activeTargetWebView?.goForward()
 			case .findInPage:
 				dismissCommandPalette(restoreFocus: false)
-				activeTargetFindBar?.present(for: activeTargetWebView)
-			case .findNext: activeTargetFindBar?.findNext()
-			case .findPrevious: activeTargetFindBar?.findPrevious()
+				activePageOverlay.findBar.present()
+			case .findNext: activePageOverlay.findBar.findNext()
+			case .findPrevious: activePageOverlay.findBar.findPrevious()
 			case .zoomIn: adjustZoom(delta: 0.1)
 			case .zoomOut: adjustZoom(delta: -0.1)
 			case .resetZoom: adjustZoom(delta: nil)
@@ -281,7 +284,7 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 	func validatePageAction(_ action: PageAction) -> Bool {
 		let webView = activeTargetWebView
 		return switch action {
-			case .reload, .hardReload, .clearCookies, .clearCache, .savePageAs, .printPage, .findInPage,
+			case .reload, .hardReload, .clearCookies, .clearCache, .savePageAs, .printPage,
 			     .zoomIn, .zoomOut, .viewSource, .toggleInspector, .inspectElements, .showJSConsole,
 			     .showNetworkInspector, .togglePiP:
 				webView != nil
@@ -289,7 +292,8 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 			case .resetZoom: webView.map { abs($0.pageZoom - 1.0) > 0.001 } ?? false
 			case .goBack: webView?.canGoBack == true
 			case .goForward: webView?.canGoForward == true
-			case .findNext, .findPrevious: activeTargetFindBar?.hasActiveSearch == true
+			case .findInPage: activePageOverlay.findBar.canFind
+			case .findNext, .findPrevious: activePageOverlay.findBar.hasActiveSearch
 			case .copyURL: activePageURL != nil
 			case .translatePage: webView?.url?.isHTTPOrHTTPS == true && webView?.pageError == nil
 			case .focusAddress, .expandToTab: false

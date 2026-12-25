@@ -30,65 +30,6 @@ struct ExtensionToolbarItem: Identifiable {
 	let isPinned: Bool
 }
 
-struct ExtensionSiteAccessPolicy: Codable, Equatable, Hashable, Sendable {
-	enum Mode: String, Codable, Hashable, Sendable { case allAllowed, onClick, specificSites }
-
-	var mode: Mode = .allAllowed
-	var allowedPatterns: [String] = []
-
-	func isAllowed(_ pattern: String) -> Bool {
-		mode == .allAllowed || (mode == .specificSites && allowedPatterns.contains(pattern))
-	}
-
-	mutating func setPattern(_ pattern: String, allowed: Bool, among requested: [String]) {
-		var set = mode == .allAllowed ? Set(requested) : (mode == .specificSites ? Set(allowedPatterns) : Set<String>())
-		if allowed {
-			set.insert(pattern)
-		} else {
-			set.remove(pattern)
-		}
-		let normalized = requested.filter(set.contains)
-		self = normalized.count == requested.count
-			? ExtensionSiteAccessPolicy(mode: .allAllowed)
-			: ExtensionSiteAccessPolicy(mode: .specificSites, allowedPatterns: normalized)
-	}
-
-	@MainActor @discardableResult
-	mutating func addAllowedSite(_ rawInput: String) -> Bool {
-		guard let normalized = Self.normalizeUserSitePattern(rawInput) else { return false }
-		mode = .specificSites
-		if !allowedPatterns.contains(normalized) {
-			allowedPatterns.append(normalized); allowedPatterns.sort()
-		}
-		return true
-	}
-
-	mutating func removeAllowedSite(_ pattern: String) {
-		mode = .specificSites
-		allowedPatterns.removeAll { $0 == pattern }
-	}
-
-	@MainActor
-	static func normalizeUserSitePattern(_ raw: String) -> String? {
-		let trimmed = raw.trimmed
-		guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
-		let candidate: String
-		if let schemeEnd = trimmed.range(of: "://") {
-			let afterScheme = trimmed[schemeEnd.upperBound...]
-			let pathStart = afterScheme.firstIndex(of: "/") ?? afterScheme.endIndex
-			let host = ManifestNormalizer.stripPort(from: afterScheme[..<pathStart])
-			let path = pathStart < afterScheme.endIndex ? afterScheme[pathStart...] : "/*"
-			candidate = "\(trimmed[..<schemeEnd.upperBound])\(host)\(path)"
-		} else {
-			guard let hostPart = trimmed.split(separator: "/", maxSplits: 1).first, !hostPart.isEmpty else { return nil }
-			candidate = "*://\(ManifestNormalizer.stripPort(from: hostPart))/*"
-		}
-		guard let pattern = try? WKWebExtension.MatchPattern(string: candidate),
-		      !pattern.matchesAllURLs, !pattern.matchesAllHosts, let host = pattern.host, !host.isEmpty else { return nil }
-		return pattern.string
-	}
-}
-
 @MainActor
 struct ExtensionInstallPrompt {
 	let name: String
@@ -197,8 +138,7 @@ enum ExtensionInstaller {
 	}
 
 	@MainActor
-	static func requestedSitePatterns(for ext: WKWebExtension?) -> (patterns: [WKWebExtension.MatchPattern], allSites: Bool) {
-		guard let ext else { return ([], false) }
+	static func requestedSitePatterns(for ext: WKWebExtension) -> (patterns: [WKWebExtension.MatchPattern], allSites: Bool) {
 		let patterns = minimalGrantMatchPatterns(from: ext.allRequestedMatchPatterns)
 		return (patterns, patterns.contains { $0.matchesAllURLs || $0.matchesAllHosts })
 	}

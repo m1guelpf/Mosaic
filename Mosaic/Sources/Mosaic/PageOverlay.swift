@@ -399,6 +399,7 @@ final class PageOverlayView: NSView {
 	}
 
 	let navigationSwipe = NavigationSwipeOverlayView()
+	let findBar = FindBarView()
 	var isShowingError: Bool { !errorHost.isHidden }
 	private let model = Model()
 	private let errorHost: NSHostingView<PageErrorContent>
@@ -422,6 +423,11 @@ final class PageOverlayView: NSView {
 			$0.top.equalToSuperview().offset(12)
 		}
 		mountAutoresizing(navigationSwipe)
+		addSubview(findBar)
+		findBar.snp.makeConstraints {
+			$0.trailing.equalToSuperview().inset(14)
+			$0.top.equalToSuperview().offset(12)
+		}
 	}
 
 	@available(*, unavailable)
@@ -440,16 +446,19 @@ final class PageOverlayView: NSView {
 	}
 
 	func retarget(_ webView: MosaicWebView?) {
-		if model.webView !== webView {
-			overlayObservation?.cancel()
-			overlayObservation = nil
-			model.webView = webView
-			model.overlayState = webView?.overlayState
-			if webView != nil {
-				overlayObservation = observe { [weak self] in self?.syncVisibility() }
-			}
+		// Compare strong overlayState (not weak webView) so cleanup still runs after webView deallocation.
+		guard model.overlayState !== webView?.overlayState || (webView != nil && webView?.pageOverlay !== self) else { return }
+		if model.webView?.pageOverlay === self { model.webView?.pageOverlay = nil }
+		webView?.pageOverlay = self
+		overlayObservation?.cancel()
+		overlayObservation = nil
+		model.webView = webView
+		model.overlayState = webView?.overlayState
+		if webView != nil {
+			overlayObservation = observe { [weak self] in self?.syncVisibility() }
 		}
 		navigationSwipe.retarget(webView)
+		findBar.retarget(webView)
 		syncVisibility()
 	}
 
@@ -468,6 +477,15 @@ final class PageOverlayView: NSView {
 		errorHost.isHidden = !showingError
 		bannerHost.isHidden = (model.overlayState?.banner == nil)
 		navigationSwipe.setErrorOverlayVisible(showingError)
+		if showingError {
+			findBar.dismiss()
+			if let webView = model.webView,
+			   let firstResponder = window?.firstResponder as? NSView,
+			   firstResponder.isDescendant(of: webView)
+			{
+				window?.makeFirstResponder(nil)
+			}
+		}
 	}
 }
 

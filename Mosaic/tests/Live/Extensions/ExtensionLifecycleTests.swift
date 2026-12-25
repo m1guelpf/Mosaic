@@ -228,7 +228,7 @@ extension LiveSuite {
 				let allCtx = try #require(controller.extensionContexts.first { $0.uniqueIdentifier == allExt.id.uuidString })
 				#expect(allCtx.hasAccess(to: alphaURL) && allCtx.hasAccess(to: betaURL))
 
-				manager.updateSiteAccess(for: allExt.id) { $0 = ExtensionSiteAccessPolicy(mode: .onClick) }
+				manager.updateSiteAccess(for: allExt.id) { $0.mode = .onClick }
 				#expect(!allCtx.hasAccess(to: alphaURL) && !allCtx.hasAccess(to: betaURL))
 
 				#expect(manager.updateSiteAccess(for: allExt.id) { $0.addAllowedSite("alpha.example") })

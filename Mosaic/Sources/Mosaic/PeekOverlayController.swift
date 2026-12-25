@@ -25,7 +25,6 @@ final class PeekOverlayController: NSViewController {
 	let isPrivate: Bool
 	let webView: MosaicWebView
 	let pageOverlay = PageOverlayView()
-	let findBar = FindBarView()
 	let webDelegate: MosaicWebViewDelegate
 	private let initialURL: URL
 	private let palette: SpacePalette
@@ -99,12 +98,8 @@ final class PeekOverlayController: NSViewController {
 	override func loadView() {
 		backdropView.wantsLayer = true
 		backdropView.onDismiss = { [weak self] in
-			guard let self else { return }
-			if self.findBar.isVisible {
-				self.findBar.dismiss()
-			} else {
-				self.requestDismiss(animated: true)
-			}
+			guard let self, !self.pageOverlay.findBar.dismiss() else { return }
+			self.requestDismiss(animated: true)
 		}
 		backdropView.onAppearanceChanged = { [weak self] in
 			guard let self else { return }
@@ -245,7 +240,6 @@ final class PeekOverlayController: NSViewController {
 		guard phase == .active else { return }
 		phase = .dismissing
 		cancelTransitionTask()
-		findBar.dismiss()
 		webView.setIconDataHandler(nil)
 		webView.alphaValue = 1
 		observations.removeAll()
@@ -284,7 +278,7 @@ final class PeekOverlayController: NSViewController {
 		if parked {
 			cancelTransitionTask()
 			clearMorph()
-			findBar.dismiss()
+			pageOverlay.findBar.dismiss()
 			loadingIndicator.retarget(nil)
 			CATransaction.withoutAnimation { shadowHost.layer?.opacity = 1; floatingButtons.layer?.opacity = 1 }
 			setBackgroundDimmed(false)
@@ -318,7 +312,7 @@ final class PeekOverlayController: NSViewController {
 		guard phase == .active else { return }
 		phase = .dismissing
 		cancelTransitionTask()
-		findBar.dismiss()
+		pageOverlay.findBar.dismiss()
 		backdropView.isDismissing = true
 		onWillDismiss?()
 
@@ -507,9 +501,8 @@ final class PeekOverlayController: NSViewController {
 		cardView.styleRounded(radius: Self.targetCornerRadius, clips: true)
 		cardView.layer?.backgroundColor = cardBackdropCGColor
 		webView.alphaValue = 0
-		cardView.mountWebViewport(webView, findBar: findBar, pageOverlay: pageOverlay)
+		cardView.mountWebViewport(webView, pageOverlay: pageOverlay)
 		pageOverlay.applyPalette(palette)
-		pageOverlay.retarget(webView)
 		loadingIndicator.applyPalette(palette)
 
 		shadowHost.applyDropShadow(alpha: 0.48, radius: 28, offset: NSSize(width: 0, height: -10))

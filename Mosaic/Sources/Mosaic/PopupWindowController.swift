@@ -67,8 +67,7 @@ class AuxiliaryBrowserWindowController: BrowserWindowController {
 		edgeInset: CGFloat = SidebarContainerController.viewportBezel
 	) {
 		viewportView.isFramed = edgeInset > 0
-		viewportView.contentView.mountWebViewport(webView, findBar: findBar, pageOverlay: pageOverlay)
-		pageOverlay.retarget(webView)
+		viewportView.contentView.mountWebViewport(webView, pageOverlay: pageOverlay)
 		loadingIndicator.retarget(webView)
 		backgroundView.addSubview(viewportView)
 		viewportView.snp.makeConstraints {
@@ -80,7 +79,6 @@ class AuxiliaryBrowserWindowController: BrowserWindowController {
 	func windowWillClose(_: Notification) {
 		dismissCommandPalette(restoreFocus: false)
 		dismissToast()
-		findBar.dismiss()
 		pageOverlay.retarget(nil)
 		loadingIndicator.retarget(nil)
 		observations.removeAll()
@@ -191,12 +189,6 @@ final class PopupWindowController: AuxiliaryBrowserWindowController {
 		hostLabel.stringValue = host.isEmpty ? url.absoluteString : host
 		if window?.title.isEmpty != false {
 			window?.title = hostLabel.stringValue
-		}
-	}
-
-	override func cancelOperation(_: Any?) {
-		if findBar.isVisible {
-			findBar.dismiss()
 		}
 	}
 }

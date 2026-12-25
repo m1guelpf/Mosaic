@@ -271,21 +271,10 @@ extension NSView {
 		}
 	}
 
-	func installFindBar(_ findBar: FindBarView) {
-		addSubview(findBar)
-		findBar.snp.makeConstraints { $0.trailing.equalToSuperview().inset(14); $0.top.equalToSuperview().offset(12) }
-	}
-
-	func installPageOverlay(_ pageOverlay: PageOverlayView) {
-		mountAutoresizing(pageOverlay)
-	}
-
-	func mountWebViewport(_ webView: MosaicWebView, findBar: FindBarView, pageOverlay: PageOverlayView? = nil) {
+	func mountWebViewport(_ webView: MosaicWebView, pageOverlay: PageOverlayView) {
 		mountAutoresizing(webView)
-		if let pageOverlay {
-			installPageOverlay(pageOverlay)
-		}
-		installFindBar(findBar)
+		mountAutoresizing(pageOverlay)
+		pageOverlay.retarget(webView)
 	}
 
 	static func makeSeparator() -> NSView {

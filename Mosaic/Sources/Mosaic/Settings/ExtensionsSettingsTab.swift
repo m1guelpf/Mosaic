@@ -291,7 +291,7 @@ private struct ExtensionDetailSheet: View {
 					get: { policy.mode == .allAllowed },
 					set: { allowAll in
 						extensionManager.updateSiteAccess(for: ext.id) {
-							$0 = ExtensionSiteAccessPolicy(mode: allowAll ? .allAllowed : .specificSites)
+							$0.setAllowAll(allowAll)
 						}
 					}
 				))

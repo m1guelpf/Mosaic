@@ -156,6 +156,7 @@ WK_SWIFT_UI_ACTOR
 @property (nonatomic, readonly, nullable) _WKInspector *_inspector NS_SWIFT_NAME(webInspector);
 
 - (void)_close NS_SWIFT_NAME(closeImmediately());
+- (void)_hideFindUI NS_SWIFT_NAME(hideFindUI());
 - (void)_pauseNowPlayingMediaSession:(void (^)(BOOL ok))completionHandler NS_SWIFT_NAME(pauseNowPlaying(completionHandler:));
 - (void)_playPredominantOrNowPlayingMediaSession:(void (^)(BOOL ok))completionHandler NS_SWIFT_NAME(playNowPlaying(completionHandler:));
 - (void)_setWindowOcclusionDetectionEnabled:(BOOL)enabled NS_SWIFT_NAME(setWindowOcclusionDetectionEnabled(_:));

@@ -216,8 +216,10 @@ final class MosaicExtensionTabAdapter: NSObject, WKWebExtensionTab {
 		!(popupWebView?.isLoading ?? info?.isLoading ?? false)
 	}
 
-	func shouldGrantPermissionsOnUserGesture(for _: WKWebExtensionContext) -> Bool {
-		true
+	func shouldGrantPermissionsOnUserGesture(for context: WKWebExtensionContext) -> Bool {
+		guard let manager = context.webExtensionController?.delegate as? ExtensionManager,
+		      let url = url(for: context) else { return false }
+		return manager.shouldGrantPermissionsOnUserGesture(for: context, url: url)
 	}
 
 	func setPinned(_ pinned: Bool, for _: WKWebExtensionContext, completionHandler: @escaping ((any Error)?) -> Void) {

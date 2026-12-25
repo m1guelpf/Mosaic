@@ -234,7 +234,7 @@ final class MosaicWebView: WKWebView {
 	private var fullscreenObservation: NSKeyValueObservation?
 	private var backForwardObservations: [NSKeyValueObservation] = []
 	private var networkInspectorTask: Task<Void, Never>?
-	weak var navigationSwipe: NavigationSwipeOverlayView?
+	weak var pageOverlay: PageOverlayView?
 	var appliedContentRuleState: (enabled: Bool, generation: Int)?
 	var syncedNotificationPermissions: [String: SitePermissionState] = [:]
 	var extensionBaseURL: URL?
@@ -311,17 +311,17 @@ final class MosaicWebView: WKWebView {
 	}
 
 	override func scrollWheel(with event: NSEvent) {
-		guard let forwarded = navigationSwipe.map({ $0.filterScrollWheel(event) }) ?? event else { return }
+		guard let forwarded = pageOverlay.map({ $0.navigationSwipe.filterScrollWheel(event) }) ?? event else { return }
 		super.scrollWheel(with: forwarded)
 	}
 
 	override func swipe(with event: NSEvent) {
-		if navigationSwipe?.handleDiscreteSwipe(event) == true { return }
+		if pageOverlay?.navigationSwipe.handleDiscreteSwipe(event) == true { return }
 		super.swipe(with: event)
 	}
 
 	func didNotHandleWheelEvent(_ event: NSEvent) {
-		navigationSwipe?.handleUnhandledWheelEvent(event)
+		pageOverlay?.navigationSwipe.handleUnhandledWheelEvent(event)
 	}
 
 	override func viewDidMoveToWindow() {

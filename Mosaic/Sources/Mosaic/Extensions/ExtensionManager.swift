@@ -50,13 +50,47 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		}
 	}
 
+	@MainActor
 	private struct ActiveContext {
 		let context: WKWebExtensionContext
-		var errorObserver: (any NSObjectProtocol)?
 		var loggedErrors: Set<String> = []
 		var lastActivityAt: Date
 		var isFreshInstall = false
+		private var synthesizedActiveTab = false
+		weak var popupAnchor: NSView?
 		let sidebars = NSHashTable<_WKWebExtensionSidebar>.weakObjects()
+
+		mutating func apply(_ policy: ExtensionSiteAccessPolicy) {
+			if context.isLoaded {
+				for case let tab as any WKWebExtensionTab in context.openTabs {
+					context.clearUserGesture(in: tab)
+				}
+			}
+			let ext = context.webExtension
+			// WebKit uses activeTab for temporary access, even if the extension requested host patterns instead.
+			if policy.mode == .onClick, !ext.allRequestedMatchPatterns.isEmpty,
+			   !context.hasPermission(.activeTab), !context.permissionStatus(for: .activeTab).isDenied
+			{
+				context.setPermissionStatus(.grantedExplicitly, for: .activeTab)
+				synthesizedActiveTab = true
+			} else if synthesizedActiveTab, policy.mode != .onClick {
+				context.setPermissionStatus(.unknown, for: .activeTab)
+				synthesizedActiveTab = false
+			}
+			let (grants, denials) = policy.resolvedHostPermissions(for: ext)
+			// Apply grants before denials; setting grantedPermissionMatchPatterns clears overlapping denials (e.g. <all_urls>).
+			context.grantedPermissionMatchPatterns = Dictionary(uniqueKeysWithValues: grants.map { ($0, .distantFuture) })
+			context.deniedPermissionMatchPatterns = Dictionary(uniqueKeysWithValues: denials.map { ($0, .distantFuture) })
+		}
+
+		func allowsClick(on url: URL, policy: ExtensionSiteAccessPolicy) -> Bool {
+			guard context.hasPermission(.activeTab), !context.permissionStatus(for: url).isDenied else { return false }
+			return switch policy.mode {
+				case .allAllowed: true
+				case .specificSites: false
+				case .onClick: !synthesizedActiveTab || context.webExtension.allRequestedMatchPatterns.contains { $0.matches(url) }
+			}
+		}
 	}
 
 	private struct ExtensionRuntime {
@@ -96,6 +130,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	@ObservationIgnored private var runtimes: [UUID: ExtensionRuntime] = [:]
 	@ObservationIgnored private var activePopup: (extensionID: UUID, popover: NSPopover)?
 	@ObservationIgnored private var pendingActionLoads: Set<UUID> = []
+	@ObservationIgnored private var isApplyingSiteAccess = false
 
 	init(
 		storageRoot: URL? = nil,
@@ -140,7 +175,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 			windowRegistry.removeProfile(profileID)
 		}
 		for runtime in runtimes.values {
-			if let obs = runtime.active?.errorObserver { NotificationCenter.default.removeObserver(obs) }
+			if let context = runtime.context { stopObserving(context) }
 		}
 		runtimes.removeAll()
 		profiles.removeAll()
@@ -283,13 +318,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 			return record.matchesHost(url.normalizedHost)
 		}
 		guard url.isHTTPOrHTTPS, let lazyPatterns else { return false }
-		switch record.siteAccessPolicy.mode {
-			case .onClick: return false
-			case .allAllowed: return lazyPatterns.contains { $0.matches(url) }
-			case .specificSites:
-				return lazyPatterns.contains { $0.matches(url) }
-					&& record.siteAccessPolicy.allowedPatterns.contains { (try? WKWebExtension.MatchPattern(string: $0))?.matches(url) == true }
-		}
+		return lazyPatterns.contains { $0.matches(url) } && record.siteAccessPolicy.allowsAutomaticAccess(to: url)
 	}
 
 	private func loadBundles(for records: some Sequence<InstalledExtension>) async {
@@ -570,12 +599,11 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	func updateSiteAccess<R>(for extensionID: UUID, _ mutate: (inout ExtensionSiteAccessPolicy) -> R) -> R {
 		var policy = siteAccessPolicy(for: extensionID)
 		let result = mutate(&policy)
+		guard let existing = installed[id: extensionID], policy != existing.siteAccessPolicy else { return result }
 		updateRecord(extensionID, bumpAction: false) { $0.siteAccessPolicy = policy }
-		if let context = runtimes[extensionID]?.context {
-			applySiteAccessPolicy(policy, to: context)
-		} else if let record = installed[id: extensionID], profiles[record.profileID]?.isActive == true,
-		          activateIfNeeded(record)
-		{
+		if runtimes[extensionID]?.active != nil {
+			applySiteAccess(for: extensionID, policy: policy)
+		} else if profiles[existing.profileID]?.isActive == true, let record = installed[id: extensionID], activateIfNeeded(record) {
 			bumpAllRevisions()
 		}
 		return result
@@ -603,10 +631,11 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 
 	func removeProfile(_ profileID: UUID) {
 		profiles[profileID]?.startState.task?.cancel()
-		for record in installed where record.profileID == profileID {
+		let removed = installed.filter { $0.profileID == profileID }
+		installed.removeAll { $0.profileID == profileID }
+		for record in removed {
 			purgeExtension(id: record.id, folderName: record.folderName, syncCompat: false)
 		}
-		installed.removeAll { $0.profileID == profileID }
 		windowRegistry.removeProfile(profileID)
 		if let removed = profiles.removeValue(forKey: profileID)?.controller {
 			profileIDByController.removeValue(forKey: ObjectIdentifier(removed))
@@ -655,25 +684,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	}
 
 	private func performLoadedAction(_ ctx: WKWebExtensionContext, extensionID: UUID, profileID: UUID, activeTabID: UUID?, relativeTo anchor: NSView) {
-		runtimes[extensionID]?.active?.lastActivityAt = now
 		let tab = activeTabID.map { windowRegistry.tabAdapter(for: $0, profileID: profileID) }
-		if let action = ctx.action(for: tab), action.presentsPopup, let popover = action.popupPopover {
-			showPopup(popover, action: action, extensionID: extensionID, relativeTo: anchor)
-		} else {
-			ctx.performAction(for: tab)
-		}
-	}
-
-	private func showPopup(_ popover: NSPopover, action: WKWebExtension.Action, extensionID: UUID, relativeTo anchor: NSView) {
-		activePopup?.popover.close()
-		popover.behavior = .transient
-		popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
-		if let sharingType = anchor.window?.sharingType {
-			popover.contentViewController?.view.window?.sharingType = sharingType
-		}
-		activePopup = (extensionID, popover)
-		action.hasUnreadBadgeText = false
-		actionRevision &+= 1
+		runtimes[extensionID]?.active?.popupAnchor = anchor
+		ctx.performAction(for: tab)
 	}
 
 	func preloadMetadata(for profileID: UUID) async {
@@ -733,26 +746,6 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 			hasOptionsPage: ctx?.optionsPageURL != nil || (meta?.hasManifestOptionsPage ?? false),
 			siteAccessPolicy: siteAccessPolicy(for: extensionID)
 		)
-	}
-
-	private func applySiteAccessPolicy(_ policy: ExtensionSiteAccessPolicy, to context: WKWebExtensionContext) {
-		let (requested, allSites) = ExtensionInstaller.requestedSitePatterns(for: context.webExtension)
-		let map: ([WKWebExtension.MatchPattern]) -> [WKWebExtension.MatchPattern: Date] = { Dictionary(uniqueKeysWithValues: $0.map { ($0, .distantFuture) }) }
-		switch policy.mode {
-			case .allAllowed:
-				context.deniedPermissionMatchPatterns = [:]; context.grantedPermissionMatchPatterns = map(requested)
-			case .onClick:
-				context.grantedPermissionMatchPatterns = [:]; context.deniedPermissionMatchPatterns = map(requested)
-			case .specificSites:
-				if allSites {
-					context.deniedPermissionMatchPatterns = [:]
-					context.grantedPermissionMatchPatterns = map(policy.allowedPatterns.compactMap { try? WKWebExtension.MatchPattern(string: $0) })
-				} else {
-					let allowed = Set(policy.allowedPatterns)
-					context.grantedPermissionMatchPatterns = map(requested.filter { allowed.contains($0.string) })
-					context.deniedPermissionMatchPatterns = map(requested.filter { !allowed.contains($0.string) })
-				}
-		}
 	}
 
 	func webViewConfiguration(for url: URL, profileID: UUID) -> (configuration: WKWebViewConfiguration, baseURL: URL)? {
@@ -845,7 +838,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		ctx.isInspectable = true
 		ctx.hasAccessToPrivateData = record.allowInPrivate
 		ext.requestedPermissions.forEach { ctx.setPermissionStatus(.grantedExplicitly, for: $0) }
-		applySiteAccessPolicy(siteAccessPolicy(for: record.id), to: ctx)
+		var active = ActiveContext(context: ctx, lastActivityAt: now, isFreshInstall: isFreshInstall)
+		active.apply(record.siteAccessPolicy)
 		if record.manifestMeta.needsCompatBridge, let dirURL = extensionDirectory(for: record.folderName) {
 			compatBridge.register(extensionID: record.id, permissions: Set(record.manifestMeta.compatPermissions), bundleDirectory: dirURL, baseURL: ctx.baseURL, context: ctx)
 		}
@@ -862,20 +856,61 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		}
 		var runtime = runtimes[record.id] ?? ExtensionRuntime()
 		runtime.webExtension = ext
-		runtime.active = ActiveContext(context: ctx, lastActivityAt: now, isFreshInstall: isFreshInstall)
+		runtime.active = active
 		runtimes[record.id] = runtime
 		windowRegistry.markTabsOpened(browserHost?.extensionTabIDs(for: record.profileID) ?? [])
 		if let store = ctx.webViewConfiguration?.websiteDataStore, store.isPersistent {
 			store.logUserInteraction(for: ctx.baseURL) {}
 		}
 		syncContextErrors(ctx, extensionID: record.id)
-		runtimes[record.id]?.active?.errorObserver = NotificationCenter.default.addObserver(forName: WKWebExtensionContext.errorsDidUpdateNotification, object: ctx, queue: .main) { [weak self, weak ctx] _ in
-			MainActor.assumeIsolated {
-				if let self, let ctx {
-					self.syncContextErrors(ctx, extensionID: record.id)
-				}
-			}
+		startObserving(ctx)
+	}
+
+	private static let optionalHostNotifications: [Notification.Name] = [
+		WKWebExtensionContext.permissionMatchPatternsWereGrantedNotification,
+		WKWebExtensionContext.permissionMatchPatternsWereDeniedNotification,
+		WKWebExtensionContext.grantedPermissionMatchPatternsWereRemovedNotification,
+		WKWebExtensionContext.deniedPermissionMatchPatternsWereRemovedNotification,
+	]
+
+	private func startObserving(_ context: WKWebExtensionContext) {
+		NotificationCenter.default.addObserver(self, selector: #selector(contextDidChange), name: WKWebExtensionContext.errorsDidUpdateNotification, object: context)
+		guard !context.webExtension.optionalPermissionMatchPatterns.isEmpty else { return }
+		for name in Self.optionalHostNotifications {
+			NotificationCenter.default.addObserver(self, selector: #selector(contextDidChange), name: name, object: context)
 		}
+	}
+
+	@objc private func contextDidChange(_ notification: Notification) {
+		guard let context = notification.object as? WKWebExtensionContext, let record = activeRecord(for: context) else { return }
+		if notification.name == WKWebExtensionContext.errorsDidUpdateNotification {
+			syncContextErrors(context, extensionID: record.id)
+		} else {
+			syncOptionalHosts(from: context, id: record.id)
+		}
+	}
+
+	private func applySiteAccess(for id: UUID, policy: ExtensionSiteAccessPolicy) {
+		guard runtimes[id]?.active != nil else { return }
+		isApplyingSiteAccess = true
+		defer { isApplyingSiteAccess = false }
+		runtimes[id]?.active?.apply(policy)
+	}
+
+	private func syncOptionalHosts(from context: WKWebExtensionContext, id: UUID) {
+		guard !isApplyingSiteAccess, let record = installed[id: id], record.siteAccessPolicy.mode == .allAllowed else { return }
+		let updated = ExtensionSiteAccessPolicy.optionalHostDecisions(in: context)
+		guard updated != record.siteAccessPolicy.optionalHosts else { return }
+		updateRecord(id, bumpAction: false) { $0.siteAccessPolicy.optionalHosts = updated }
+	}
+
+	private func stopObserving(_ context: WKWebExtensionContext) {
+		NotificationCenter.default.removeObserver(self, name: nil, object: context)
+	}
+
+	private func activeRecord(for context: WKWebExtensionContext) -> InstalledExtension? {
+		guard let id = UUID(uuidString: context.uniqueIdentifier), runtimes[id]?.context === context else { return nil }
+		return installed[id: id]
 	}
 
 	private func syncCompatUserScripts(for profileID: UUID, freshInstallID: UUID? = nil) {
@@ -923,9 +958,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		compatBridge.unregister(extensionID: extensionID)
 		nativeMessaging.disconnectAll(for: extensionID)
 		guard var runtime = runtimes[extensionID], let active = runtime.active else { return }
-		if let observer = active.errorObserver {
-			NotificationCenter.default.removeObserver(observer)
-		}
+		stopObserving(active.context)
 		runtime.active = nil
 		if activePopup?.extensionID == extensionID {
 			activePopup?.popover.close()
@@ -998,53 +1031,56 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	}
 
 	func webExtensionController(_: WKWebExtensionController, promptForPermissions permissions: Set<WKWebExtension.Permission>, in _: (any WKWebExtensionTab)?, for context: WKWebExtensionContext, completionHandler: @escaping (Set<WKWebExtension.Permission>, Date?) -> Void) {
-		promptAndGrant(permissions.filter { context.permissionStatus(for: $0) != .deniedExplicitly }, for: context, titleSuffix: "permissions", message: { items in
+		promptAndGrant(permissions.filter { !context.permissionStatus(for: $0).isDenied }, for: context, titleSuffix: "permissions", message: { items in
 			let note = items.contains(.nativeMessaging) ? "\n\nNative messaging lets this extension communicate with cooperating native applications on your Mac." : ""
 			return "Requested: \(items.map(\.rawValue).sorted().joined(separator: ", "))\(note)"
 		}, onDeny: { $0.forEach { context.setPermissionStatus(.deniedExplicitly, for: $0) } }, completionHandler: completionHandler)
 	}
 
+	func shouldGrantPermissionsOnUserGesture(for context: WKWebExtensionContext, url: URL) -> Bool {
+		guard let record = activeRecord(for: context) else { return false }
+		return runtimes[record.id]?.active?.allowsClick(on: url, policy: record.siteAccessPolicy) ?? false
+	}
+
+	private static func declaredMatchPatterns(for ext: WKWebExtension) -> Set<WKWebExtension.MatchPattern> {
+		ext.allRequestedMatchPatterns.union(ext.optionalPermissionMatchPatterns)
+	}
+
 	func webExtensionController(_: WKWebExtensionController, promptForPermissionToAccess urls: Set<URL>, in _: (any WKWebExtensionTab)?, for context: WKWebExtensionContext, completionHandler: @escaping (Set<URL>, Date?) -> Void) {
-		if let extID = UUID(uuidString: context.uniqueIdentifier), siteAccessPolicy(for: extID).mode != .allAllowed {
-			completionHandler([], nil); return
-		}
-		let ext = context.webExtension
-		let hasActiveTab = ext.requestedPermissions.contains(.activeTab) || ext.optionalPermissions.contains(.activeTab)
+		let hasActiveTab = context.hasPermission(.activeTab)
+		let declared = Self.declaredMatchPatterns(for: context.webExtension)
 		let eligible = urls.filter { url in
-			context.permissionStatus(for: url) != .deniedExplicitly
-				&& (hasActiveTab || ext.allRequestedMatchPatterns.contains { $0.matches(url) } || ext.optionalPermissionMatchPatterns.contains { $0.matches(url) })
+			!context.permissionStatus(for: url).isDenied && (hasActiveTab || declared.contains { $0.matches(url) })
 		}
-		promptAndGrant(eligible, for: context, titleSuffix: "website access", message: { items in
+		promptAndGrant(eligible, for: context, forHosts: true, titleSuffix: "website access", message: { items in
 			let hosts = Set(items.compactMap { $0.host(percentEncoded: false) }).sorted().prefix(5).joined(separator: ", ")
 			return hosts.isEmpty ? "\(items.count) URL(s)" : hosts
-		}, onDeny: { denied in
-			for url in denied {
-				context.setPermissionStatus(.deniedExplicitly, for: url)
-				if let scheme = url.scheme, let host = url.host(percentEncoded: false), !host.isEmpty,
-				   let pattern = try? WKWebExtension.MatchPattern(scheme: scheme, host: host, path: "/*")
-				{
-					context.setPermissionStatus(.deniedExplicitly, for: pattern)
-				}
-			}
-		}, completionHandler: completionHandler)
+		}, onDeny: { $0.forEach { context.setPermissionStatus(.deniedExplicitly, for: $0) } }, completionHandler: completionHandler)
 	}
 
 	func webExtensionController(_: WKWebExtensionController, promptForPermissionMatchPatterns matchPatterns: Set<WKWebExtension.MatchPattern>, in _: (any WKWebExtensionTab)?, for context: WKWebExtensionContext, completionHandler: @escaping (Set<WKWebExtension.MatchPattern>, Date?) -> Void) {
+		let declared = Self.declaredMatchPatterns(for: context.webExtension)
+		let eligible = matchPatterns.filter { pattern in
+			!context.permissionStatus(for: pattern).isDenied && declared.contains { $0.matches(pattern) }
+		}
 		promptAndGrant(
-			matchPatterns.filter { context.permissionStatus(for: $0) != .deniedExplicitly }, for: context, titleSuffix: "host access",
+			eligible, for: context, forHosts: true, titleSuffix: "host access",
 			message: { $0.map(\.string).sorted().prefix(5).joined(separator: ", ") },
 			onDeny: { $0.forEach { context.setPermissionStatus(.deniedExplicitly, for: $0) } }, completionHandler: completionHandler
 		)
 	}
 
-	private func promptAndGrant<T: Hashable>(_ items: Set<T>, for context: WKWebExtensionContext, titleSuffix: String, message: (Set<T>) -> String, onDeny: @escaping @MainActor (Set<T>) -> Void, completionHandler: @escaping (Set<T>, Date?) -> Void) {
-		guard !items.isEmpty else { completionHandler([], nil); return }
+	private func promptAndGrant<T: Hashable>(_ items: Set<T>, for context: WKWebExtensionContext, forHosts: Bool = false, titleSuffix: String, message: (Set<T>) -> String, onDeny: @escaping @MainActor (Set<T>) -> Void, completionHandler: @escaping (Set<T>, Date?) -> Void) {
+		guard !items.isEmpty, let record = activeRecord(for: context), !forHosts || record.siteAccessPolicy.mode == .allAllowed else {
+			completionHandler([], nil); return
+		}
 		let (title, body) = ("Allow \"\(context.webExtension.displayName ?? "Extension")\" \(titleSuffix)?", message(items))
 		Task { @MainActor [weak self] in
 			let allowed = await self?.confirmPermission(title: title, message: body) ?? false
-			if !allowed {
-				onDeny(items)
+			guard let self, let current = self.activeRecord(for: context), !forHosts || current.siteAccessPolicy.mode == .allAllowed else {
+				completionHandler([], nil); return
 			}
+			if !allowed { onDeny(items) }
 			completionHandler(allowed ? items : [], nil)
 		}
 	}
@@ -1058,16 +1094,29 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 
 	func webExtensionController(_: WKWebExtensionController, didUpdate _: WKWebExtension.Action, forExtensionContext context: WKWebExtensionContext) {
 		actionRevision &+= 1
-		if let extID = UUID(uuidString: context.uniqueIdentifier), installed[id: extID]?.isPinned == true {
+		if activeRecord(for: context)?.isPinned == true {
 			pinnedActionRevision &+= 1
 		}
 	}
 
 	func webExtensionController(_: WKWebExtensionController, presentActionPopup action: WKWebExtension.Action, for context: WKWebExtensionContext, completionHandler: @escaping ((any Error)?) -> Void) {
-		if let extID = UUID(uuidString: context.uniqueIdentifier), let anchor = browserHost?.extensionPopupAnchor(for: extID), let popover = action.popupPopover {
-			showPopup(popover, action: action, extensionID: extID, relativeTo: anchor)
-		}
-		completionHandler(nil)
+		defer { completionHandler(nil) }
+		guard let id = activeRecord(for: context)?.id else { return }
+		let tab = action.associatedTab as? MosaicExtensionTabAdapter
+		let tabWindow = tab?.windowAdapter?.backingWindow
+		let origin = runtimes[id]?.active?.popupAnchor
+		runtimes[id]?.active?.popupAnchor = nil
+		let validOrigin = origin.flatMap { $0.window != nil && (tabWindow == nil || $0.window === tabWindow) ? $0 : nil }
+		guard let anchor = validOrigin ?? (tab?.host ?? browserHost)?.extensionPopupAnchor(for: id),
+		      let window = anchor.window, let popover = action.popupPopover else { return }
+
+		activePopup?.popover.close()
+		popover.behavior = .transient
+		popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+		popover.contentViewController?.view.window?.sharingType = window.sharingType
+		activePopup = (id, popover)
+		action.hasUnreadBadgeText = false
+		actionRevision &+= 1
 	}
 
 	func webExtensionController(_: WKWebExtensionController, sendMessage message: Any, toApplicationWithIdentifier applicationIdentifier: String?, for extensionContext: WKWebExtensionContext) async throws -> Any? {
@@ -1077,7 +1126,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 
 	func webExtensionController(_: WKWebExtensionController, connectUsing messagePort: WKWebExtension.MessagePort, for extensionContext: WKWebExtensionContext, completionHandler: @escaping ((any Error)?) -> Void) {
 		if messagePort.applicationIdentifier == ExtensionCompatScript.internalPortID {
-			guard let extID = UUID(uuidString: extensionContext.uniqueIdentifier) else { completionHandler(NativeMessagingError.missingExtensionID); return }
+			guard let extID = activeRecord(for: extensionContext)?.id else { completionHandler(NativeMessagingError.missingExtensionID); return }
 			compatBridge.attach(port: messagePort, extensionID: extID)
 			completionHandler(nil); return
 		}
@@ -1088,9 +1137,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	}
 
 	private func validateNativeTarget(_ applicationIdentifier: String?, for context: WKWebExtensionContext) throws -> (UUID, String, String) {
-		guard let extID = UUID(uuidString: context.uniqueIdentifier), let record = installed[id: extID], let chromeID = record.chromeID else { throw NativeMessagingError.missingExtensionID }
+		guard let record = activeRecord(for: context), let chromeID = record.chromeID else { throw NativeMessagingError.missingExtensionID }
 		guard let hostName = applicationIdentifier, !hostName.isEmpty else { throw NativeMessagingError.invalidHostName(applicationIdentifier ?? "") }
 		guard record.manifestMeta.usesNativeMessaging else { throw NativeMessagingError.permissionDenied(hostName) }
-		return (extID, chromeID, hostName)
+		return (record.id, chromeID, hostName)
 	}
 }

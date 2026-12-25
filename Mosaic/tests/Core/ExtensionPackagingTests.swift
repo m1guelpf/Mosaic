@@ -298,6 +298,16 @@ extension CoreSuite {
 			#expect(ExtensionSiteAccessPolicy.normalizeUserSitePattern(input) == expected)
 		}
 
+		@Test func `ExtensionSiteAccessPolicy decodes legacy JSON without optionalHosts and preserves optionalHosts across policy mutations`() throws {
+			var policy = try JSONDecoder().decode(ExtensionSiteAccessPolicy.self, from: Data(#"{"allowedPatterns":[],"mode":"allAllowed"}"#.utf8))
+			#expect(policy == ExtensionSiteAccessPolicy())
+			policy.optionalHosts = ["https://opt.invalid/*": true]
+			policy.setAllowAll(false)
+			#expect(policy.mode == .specificSites && policy.allowedPatterns.isEmpty && policy.optionalHosts == ["https://opt.invalid/*": true])
+			policy.setPattern("https://req.invalid/*", allowed: true, among: ["https://req.invalid/*"])
+			#expect(policy.mode == .allAllowed && policy.optionalHosts == ["https://opt.invalid/*": true])
+		}
+
 		@Test @MainActor func `minimalGrantMatchPatterns collapses overlapping patterns and reduces <all_urls> to a single grant`() throws {
 			let patterns = try Set([
 				"*://*.steampowered.com/*",

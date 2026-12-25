@@ -431,11 +431,8 @@ final class NavigationSwipeOverlayView: NSView {
 	}
 
 	func retarget(_ webView: MosaicWebView?) {
-		guard targetWebView !== webView else { return }
-		if targetWebView?.navigationSwipe === self { targetWebView?.navigationSwipe = nil }
 		cancel(animated: false)
 		targetWebView = webView
-		webView?.navigationSwipe = self
 	}
 
 	func setErrorOverlayVisible(_ visible: Bool) {

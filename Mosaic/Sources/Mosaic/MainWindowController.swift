@@ -64,8 +64,8 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		activePeek?.webView ?? activeWebView
 	}
 
-	override var activeTargetFindBar: FindBarView? {
-		activePeek?.findBar ?? findBar
+	override var activePageOverlay: PageOverlayView {
+		activePeek?.pageOverlay ?? pageOverlay
 	}
 
 	override var activeTargetStore: BrowserStore? {
@@ -259,6 +259,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		observationTokens.forEach { $0.cancel() }
 		observationTokens.removeAll()
 		loadingIndicator.retarget(nil)
+		pageOverlay.retarget(nil)
 		dismissAllPeeksImmediately()
 		tabSwitcher.cancel()
 		(window as? MosaicWindow)?.onInterceptEvent = nil
@@ -274,7 +275,6 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		auxiliaryWindows.removeAll()
 		if isPrivate {
 			closeExtensionSidebar()
-			findBar.dismiss()
 			for session in pool.liveSessions {
 				pool.closeTab(session.tabID)
 			}
@@ -339,7 +339,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		}
 		await UpdateRelaunchTransition.playExit(
 			of: window,
-			webView: pageOverlay.isShowingError ? nil : activeTargetWebView,
+			webView: activePageOverlay.isShowingError ? nil : activeTargetWebView,
 			alongside: work
 		)
 	}
@@ -348,8 +348,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		webHost.wantsLayer = true
 		viewportView.contentView.addSubview(webHost)
 		webHost.pinEdges(to: viewportView.contentView)
-		viewportView.contentView.installPageOverlay(pageOverlay)
-		viewportView.contentView.installFindBar(findBar)
+		viewportView.contentView.mountAutoresizing(pageOverlay)
 		if let mcpHandoffBanner {
 			viewportView.contentView.addSubview(mcpHandoffBanner)
 			mcpHandoffBanner.snp.makeConstraints {
@@ -652,7 +651,6 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 			syncViewportBackgroundColor()
 			syncActiveToolbarAndLoading(forceNilToolbar: true)
 			pageOverlay.retarget(nil)
-			findBar.retarget(nil)
 			window?.title = formattedWindowTitle(nil)
 			updateHandoff()
 			return
@@ -670,7 +668,6 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		}
 		syncViewportBackgroundColor()
 		pageOverlay.retarget(webView)
-		findBar.retarget(webView)
 		window?.title = formattedWindowTitle(tab.title)
 		extensionManager?.notifyTabActivated(tab.id, previousTabID: previousTabID == tab.id ? nil : previousTabID, profileID: tab.profileID)
 		updateHandoff()
@@ -682,7 +679,8 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	private func focusActiveWebViewIfIdle() {
 		guard let window, !(window.firstResponder is NSView),
 		      !isCommandPaletteVisible, window.attachedSheet == nil,
-		      previewItemURL == nil, !sidebarController.isCreatingSpace else { return }
+		      previewItemURL == nil, !sidebarController.isCreatingSpace,
+		      !activePageOverlay.isShowingError else { return }
 		window.focus(activeTargetWebView)
 	}
 
@@ -1152,15 +1150,11 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		} else if tabSwitcher.isSessionActive {
 			tabSwitcher.cancel()
 		} else if let peek = activePeek {
-			if peek.findBar.isVisible {
-				peek.findBar.dismiss()
-			} else {
+			if !peek.pageOverlay.findBar.dismiss() {
 				peek.requestDismiss()
 			}
-		} else if sidebarController.handleEscape() {
-			return
-		} else if findBar.isVisible {
-			findBar.dismiss()
+		} else if !sidebarController.handleEscape() {
+			pageOverlay.findBar.dismiss()
 		}
 	}
 

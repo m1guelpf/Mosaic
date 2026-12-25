@@ -24,7 +24,7 @@ enum ManifestNormalizer: Sendable {
 	static let supportedPermissions: Set<String> = [
 		"activeTab", "alarms", "clipboardWrite", "contextMenus", "cookies",
 		"declarativeNetRequest", "declarativeNetRequestFeedback", "declarativeNetRequestWithHostAccess",
-		"menus", "nativeMessaging", "scripting", "sidePanel", "storage", "tabs",
+		"menus", "nativeMessaging", "offscreen", "scripting", "sidePanel", "storage", "tabs",
 		"unlimitedStorage", "webNavigation", "webRequest",
 	]
 	private static let benignStrippedKeys = [

@@ -454,6 +454,94 @@ extension LiveSuite {
 			}
 		}
 
+		@Test func `Find respects repeated commands and ignores results after dismissal or navigation`() async throws {
+			try await withMainWindow(store: .makePrivate()) { controller, _, window in
+				let tab = try #require(controller.openTab(url: URL(string: "about:blank")!))
+				let view = tab.session.webView
+				await tab.session.waitUntilReady()
+				view.loadHTMLString("<p>one one one</p>", baseURL: nil)
+				await view.waitUntilLoaded()
+				controller.handlePageAction(.findInPage, sender: nil)
+				let bar = controller.pageOverlay.findBar
+				let editor = try #require(window.firstResponder as? NSTextView)
+				let status = try #require(bar.recursiveSubviews.compactMap { $0 as? NSTextField }.first { !$0.isEditable })
+
+				editor.insertText("one", replacementRange: editor.selectedRange())
+				controller.handlePageAction(.findNext, sender: nil)
+				controller.handlePageAction(.findNext, sender: nil)
+				#expect(await eventually { (try? await view.js("getSelection().anchorOffset") as Int?) == 8 })
+				controller.handlePageAction(.findPrevious, sender: nil)
+				#expect(await eventually { (try? await view.js("getSelection().anchorOffset") as Int?) == 4 })
+
+				editor.selectAll(nil)
+				editor.insertText("missing", replacementRange: editor.selectedRange())
+				bar.dismiss()
+				await view.waitForNextPresentationUpdate()
+				#expect(status.isHidden && !bar.isVisible)
+				bar.present()
+				#expect(await eventually { !status.isHidden })
+				view.loadHTMLString("<p>another document</p>", baseURL: nil)
+				await view.waitUntilLoaded()
+				#expect(status.isHidden && bar.hasActiveSearch)
+				bar.present()
+				#expect(await eventually { !status.isHidden })
+				editor.deleteBackward(nil)
+				#expect(!controller.validatePageAction(.findNext))
+
+				view.pageError = .http(500, url: URL(string: "https://example.com/")!, isProvisional: false)
+				#expect(!controller.validatePageAction(.findNext))
+				#expect(await eventually { !bar.isVisible })
+				#expect((window.firstResponder as? NSView)?.isDescendant(of: view) != true)
+				#expect(!controller.validatePageAction(.findInPage))
+				bar.present()
+				#expect(!bar.isVisible)
+
+				// Setting pageError while webView itself holds focus also resigns focus behind the error overlay.
+				view.pageError = nil
+				#expect(await eventually { !controller.pageOverlay.isShowingError })
+				#expect(window.focus(view))
+				#expect((window.firstResponder as? NSView)?.isDescendant(of: view) == true)
+				view.pageError = .http(500, url: URL(string: "https://example.com/")!, isProvisional: false)
+				#expect(await eventually { controller.pageOverlay.isShowingError && (window.firstResponder as? NSView)?.isDescendant(of: view) != true })
+			}
+		}
+
+		@Test func `Find follows the active tab through suspension and Peek`() async throws {
+			let store = BrowserStore.makePrivate()
+			try await withMainWindow(store: store) { controller, pool, window in
+				let url = URL(string: "about:blank")!
+				let first = try #require(controller.openTab(url: url))
+				await first.session.waitUntilReady()
+				let view = first.session.webView
+				view.loadHTMLString("<p>one one one</p>", baseURL: nil)
+				await view.waitUntilLoaded()
+				let second = try #require(controller.openTab(url: url))
+				await second.session.waitUntilReady()
+				try #require(await pool.suspendTab(first.tab.id))
+
+				controller.handlePageAction(.findInPage, sender: nil)
+				let bar = controller.pageOverlay.findBar
+				let editor = try #require(window.firstResponder as? NSTextView)
+				editor.insertText("one", replacementRange: editor.selectedRange())
+				controller.focusTabForDialog(first.tab.id)
+				controller.handlePageAction(.findPrevious, sender: nil)
+				#expect(await eventually { view.isInteractivePage && view.window != nil })
+				#expect(await eventually { (try? await view.js("getSelection().anchorOffset") as Int?) == 8 })
+
+				controller.presentPeek(url: url, profileID: first.tab.profileID)
+				controller.handlePageAction(.findInPage, sender: nil)
+				let peekBar = controller.activePageOverlay.findBar
+				#expect(peekBar !== bar && peekBar.isVisible && !peekBar.hasActiveSearch)
+				controller.cancelOperation(nil)
+				#expect(!peekBar.isVisible && bar.hasActiveSearch && controller.hasOpenPeek(for: first.tab.id))
+
+				second.session.webView.pageError = .http(500, url: URL(string: "https://example.com/")!, isProvisional: false)
+				controller.focusTabForDialog(second.tab.id)
+				#expect(!bar.isVisible)
+				#expect((window.firstResponder as? NSView)?.isDescendant(of: second.session.webView) != true)
+			}
+		}
+
 		@Test func `Switching tabs restores keyboard focus to the displayed web view while preserving overlay and sidebar focus`() async throws {
 			let store = BrowserStore()
 			try await withMainWindow(store: store) { controller, _, window in
@@ -480,12 +568,13 @@ extension LiveSuite {
 				#expect(await eventually { isFirstResponderInside(webViewA) })
 
 				// Find bar keeps keyboard focus across tab switches.
-				controller.findBar.present(for: webViewA)
-				#expect(isFirstResponderInside(controller.findBar))
+				let findBar = controller.pageOverlay.findBar
+				controller.handlePageAction(.findInPage, sender: nil)
+				#expect(isFirstResponderInside(findBar))
 				store.selectTab(tabB.id)
 				#expect(await eventually { webViewB.superview === controller.webHost })
-				#expect(isFirstResponderInside(controller.findBar))
-				controller.findBar.dismiss()
+				#expect(isFirstResponderInside(findBar))
+				findBar.dismiss()
 				#expect(isFirstResponderInside(webViewB))
 
 				// Command palette keeps keyboard focus across background tab switches.
