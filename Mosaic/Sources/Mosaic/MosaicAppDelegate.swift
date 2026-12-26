@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 import Sharing
 import Dependencies
 import SwiftNavigation
@@ -83,7 +84,7 @@ final class AppSession {
 		}
 		webNotificationManager.onFocusWebView = { [weak mainWindowController] target in
 			if mainWindowController?.focusWebView(target) == true {
-				NSApp.activate()
+				NSApp.activateSuppressingFullscreenRestore()
 			}
 		}
 		webNotificationManager.onPermissionChanged = { [weak mainWindowController] permission, host, profileID in
@@ -246,6 +247,11 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 	private var isConfirmingTermination = false
 	private var mosaicLiteHotKey: GlobalMosaicLiteHotKey?
 	private var hotKeyObservation: ObserveToken?
+	private weak var fullscreenWindowOnDeactivate: NSWindow?
+
+	func suppressFullscreenRestore() {
+		fullscreenWindowOnDeactivate = nil
+	}
 
 	@SharedReader(.mosaicLiteGlobalShortcut) private var mosaicLiteGlobalShortcut
 	@SharedReader(.mosaicLiteExternalLinks) private var mosaicLiteExternalLinks
@@ -294,11 +300,65 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 	}
 
 	private func stopSession(_ session: AppSession) {
+		fullscreenWindowOnDeactivate = nil
 		hotKeyObservation?.cancel()
 		hotKeyObservation = nil
 		mosaicLiteHotKey?.unregister()
 		mosaicLiteHotKey = nil
 		session.stop()
+	}
+
+	public func applicationWillResignActive(_: Notification) {
+		fullscreenWindowOnDeactivate = Self.activeFullscreenWindow(from: NSApp.keyWindow)
+	}
+
+	public func applicationDidBecomeActive(_: Notification) {
+		guard let target = fullscreenWindowOnDeactivate else { return }
+		fullscreenWindowOnDeactivate = nil
+		let hasPendingMouseDown = NSApp.nextEvent(
+			matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown],
+			until: .distantPast, inMode: .default, dequeue: false
+		) != nil
+		guard Self.isActiveFullscreenWindow(target),
+		      target !== NSApp.keyWindow || !target.isOnActiveSpace,
+		      Self.isAppSwitchActivation(
+		      	event: NSApp.currentEvent,
+		      	pressedMouseButtons: NSEvent.pressedMouseButtons,
+		      	hasPendingMouseDown: hasPendingMouseDown,
+		      	hasModalWindow: NSApp.modalWindow != nil
+		      ) else { return }
+		target.makeKeyAndOrderFront(nil)
+	}
+
+	static func activeFullscreenWindow(from window: NSWindow?) -> NSWindow? {
+		[window, window?.parent].compactMap(\.self).first(where: isActiveFullscreenWindow)
+	}
+
+	static func isActiveFullscreenWindow(_ window: NSWindow) -> Bool {
+		guard window.isVisible, window.canBecomeKey, window.styleMask.contains(.fullScreen) else { return false }
+		// WebKit's WebCoreFullScreenWindow stays visible while animating out; skip if already exiting.
+		if !(window is MosaicWindow), let webView = firstWebView(in: window.contentView) {
+			return webView.fullscreenState == .inFullscreen || webView.fullscreenState == .enteringFullscreen
+		}
+		return true
+	}
+
+	static func isAppSwitchActivation(
+		event: NSEvent?,
+		pressedMouseButtons: Int = NSEvent.pressedMouseButtons,
+		hasPendingMouseDown: Bool = false,
+		hasModalWindow: Bool = false
+	) -> Bool {
+		guard !hasModalWindow, pressedMouseButtons == 0, !hasPendingMouseDown,
+		      let event, event.type == .appKitDefined, event.subtype == .applicationActivated else { return false }
+		// windowNumber != 0 means the user clicked a specific window. data2 bits 0x400 (AppleEvent pending:
+		// external URL / Dock reopen) and 0x800 (AppKit suppress-recent-window) stay on the desktop Space.
+		return event.windowNumber == 0 && (event.data2 & 0xC00) == 0
+	}
+
+	private static func firstWebView(in view: NSView?) -> WKWebView? {
+		guard let view else { return nil }
+		return (view as? WKWebView) ?? view.subviews.lazy.compactMap(firstWebView(in:)).first
 	}
 
 	public func application(_: NSApplication, open urls: [URL]) {

@@ -134,7 +134,7 @@ final class UserNotificationRouter: NSObject, UNUserNotificationCenterDelegate, 
 		let actionIdentifier = response.actionIdentifier
 		await MainActor.run {
 			if actionIdentifier != UNNotificationDismissActionIdentifier {
-				NSApp.activate()
+				NSApp.activateSuppressingFullscreenRestore()
 			}
 			for (prefix, handler) in handlersByPrefix where identifier.hasPrefix(prefix) {
 				handler(identifier, actionIdentifier)

@@ -431,7 +431,7 @@ final class MCPClientTrustStore {
 		}
 		alert.buttons.last?.keyEquivalent = "\u{1b}"
 
-		NSApp.activate()
+		NSApp.activateSuppressingFullscreenRestore()
 		let idx = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
 		return actions.indices.contains(idx) ? actions[idx] : .deny
 	}

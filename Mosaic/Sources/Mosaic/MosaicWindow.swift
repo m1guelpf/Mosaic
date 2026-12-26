@@ -168,6 +168,11 @@ extension NSApplication {
 	func validatedTarget(forAction action: Selector, from sender: Any? = nil) -> AnyObject? {
 		validatedTarget(for: NSMenuItem(title: "", action: action, keyEquivalent: ""), from: sender)
 	}
+
+	func activateSuppressingFullscreenRestore() {
+		(delegate as? MosaicAppDelegate)?.suppressFullscreenRestore()
+		activate()
+	}
 }
 
 @MainActor

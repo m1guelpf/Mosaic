@@ -1471,7 +1471,7 @@ extension NSWindowController {
 		showWindow(nil)
 		window?.makeKeyAndOrderFront(nil)
 		if activate {
-			NSApp.activate()
+			NSApp.activateSuppressingFullscreenRestore()
 		}
 	}
 }
