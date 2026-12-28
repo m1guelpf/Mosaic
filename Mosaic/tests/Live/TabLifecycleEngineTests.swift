@@ -226,6 +226,13 @@ extension LiveSuite {
 				#expect(controller.activeWebView === cmdSession.webView && store.runtimeState(for: cmdTab.id).sleepState == .active)
 				#expect(try await cmdSession.webView.js("window.__bgLoaded === true") as Bool? == true)
 				#expect(hitCounts.withLock { $0["/bg-cmd", default: 0] } == 1)
+
+				try await ctxSession.webView.evaluateJavaScript("document.body.append(new Audio('/media'))")
+				#expect(await pool.suspendTab(ctxTab.id))
+				#expect(hitCounts.withLock { $0["/media"] == nil })
+				store.selectTab(ctxTab.id)
+				#expect(await eventually { hitCounts.withLock { $0["/media"] != nil } })
+				#expect(hitCounts.withLock { $0["/bg-ctx", default: 0] } == 1)
 			}
 		}
 

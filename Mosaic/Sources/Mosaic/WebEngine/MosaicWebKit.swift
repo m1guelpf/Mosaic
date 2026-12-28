@@ -230,7 +230,6 @@ final class MosaicEngineRuntime {
 
 @MainActor
 final class MosaicWebView: WKWebView {
-	private var hasEnteredWindow = false
 	private var fullscreenObservation: NSKeyValueObservation?
 	private var backForwardObservations: [NSKeyValueObservation] = []
 	private var networkInspectorTask: Task<Void, Never>?
@@ -324,13 +323,15 @@ final class MosaicWebView: WKWebView {
 		pageOverlay?.navigationSwipe.handleUnhandledWheelEvent(event)
 	}
 
+	func allowMediaIfReady() {
+		guard window != nil, isInteractivePage else { return }
+		setMayStartMediaWhenInWindow(true)
+	}
+
 	override func viewDidMoveToWindow() {
 		super.viewDidMoveToWindow()
 		if window != nil {
-			if !hasEnteredWindow {
-				hasEnteredWindow = true
-				setMayStartMediaWhenInWindow(true)
-			}
+			allowMediaIfReady()
 			(navigationDelegate as? MosaicWebViewDelegate)?.handleRevealedInWindow()
 		} else {
 			overlayState.clearBanner(.pointerLocked)

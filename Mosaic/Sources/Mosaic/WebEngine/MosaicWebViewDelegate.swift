@@ -408,6 +408,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		} else if !resumed, webView.webProcessPID > 0 {
 			webView.reload()
 		} else if resumed {
+			webView.allowMediaIfReady()
 			webView.pageOverlay?.findBar.resumePendingSearch()
 			if !isPrivate, let host = webView.url.flatMap(WebNotificationManager.eligibleHost(for:)) {
 				runtime.notificationManager?.syncPermission(for: host, profileID: profileID, on: webView, live: true)
