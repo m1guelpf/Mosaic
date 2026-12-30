@@ -258,3 +258,31 @@ final class MainMenuController: NSObject, NSMenuDelegate {
 		return item
 	}
 }
+
+@MainActor
+extension NSMenu {
+	func matchingKeyEquivalentItem(for event: NSEvent) -> NSMenuItem? {
+		guard let key = event.shortcutKey, !event.shortcutModifiers.subtracting(.shift).isEmpty else { return nil }
+		return matchingItem(key: key, modifiers: event.shortcutModifiers, event: event)
+	}
+
+	private func matchingItem(key: String, modifiers: NSEvent.ModifierFlags, event: NSEvent) -> NSMenuItem? {
+		var target: AnyObject?; var action: Selector?
+		_ = delegate?.menuHasKeyEquivalent?(self, for: event, target: &target, action: &action)
+		for item in items where !item.isHidden {
+			if let submenu = item.submenu {
+				if let match = submenu.matchingItem(key: key, modifiers: modifiers, event: event) { return match }
+			} else if !item.keyEquivalent.isEmpty {
+				let itemKey = item.keyEquivalent.lowercased()
+				let itemMods = item.keyEquivalentModifierMask.intersection(.shortcutModifiers).union(item.keyEquivalent != itemKey ? .shift : [])
+				if itemKey == "+", itemMods == .command,
+				   (key == "+" && modifiers.subtracting(.shift) == .command) || (key == "=" && modifiers == .command)
+				{
+					return item
+				}
+				if itemKey == key, itemMods == modifiers { return item }
+			}
+		}
+		return nil
+	}
+}

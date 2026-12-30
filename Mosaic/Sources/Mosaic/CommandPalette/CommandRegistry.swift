@@ -1,6 +1,28 @@
 import AppKit
 import Foundation
 
+extension NSEvent.ModifierFlags {
+	static let shortcutModifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
+}
+
+extension NSEvent {
+	var shortcutModifiers: NSEvent.ModifierFlags {
+		modifierFlags.intersection(.shortcutModifiers)
+	}
+
+	var shortcutKey: String? {
+		guard type == .keyDown || type == .keyUp,
+		      let raw = charactersIgnoringModifiers?.lowercased(), !raw.isEmpty else { return nil }
+		if modifierFlags.contains(.command),
+		   let scalar = raw.unicodeScalars.first, !scalar.isASCII, !(0xF700...0xF8FF).contains(scalar.value),
+		   let ascii = characters?.lowercased(), !ascii.isEmpty, ascii.unicodeScalars.allSatisfy(\.isASCII)
+		{
+			return ascii
+		}
+		return raw
+	}
+}
+
 protocol TaggedAction: RawRepresentable, Sendable where RawValue == Int {
 	static var selector: Selector { get }
 }
@@ -194,5 +216,31 @@ enum CommandRegistry: Sendable {
 
 	static func paletteCommands(isPrivate: Bool) -> [BrowserCommand] {
 		isPrivate ? privatePaletteCommands : standardPaletteCommands
+	}
+
+	static func windowShortcut(for event: NSEvent) -> BrowserCommand? {
+		guard let key = event.shortcutKey else { return nil }
+		let modifiers = event.shortcutModifiers
+		return windowShortcuts.first { $0.keyEquivalent == key && $0.modifierFlags == modifiers }
+	}
+}
+
+@MainActor
+extension NSMenuItem {
+	/// Shortcuts that responsive web apps may claim via `keydown` `preventDefault()`
+	/// before Mosaic handles them. All other menu and window shortcuts stay browser-reserved.
+	var yieldsToWebPage: Bool {
+		switch action {
+			case PageAction.selector:
+				PageAction(sender: self).map { [.findInPage, .findNext, .findPrevious, .savePageAs, .printPage, .togglePiP].contains($0) } ?? false
+			case MainAction.selector:
+				MainAction(sender: self).map { [.commandPalette, .toggleSidebar, .togglePin, .clearToday].contains($0) } ?? false
+			case AppAction.selector:
+				AppAction(sender: self).map { [.smartUndo, .smartRedo, .showHistory].contains($0) } ?? false
+			case #selector(NSText.cut(_:)), #selector(NSText.copy(_:)), #selector(NSText.paste(_:)),
+			     #selector(NSTextView.pasteAsPlainText(_:)), #selector(NSText.selectAll(_:)):
+				true
+			default: false
+		}
 	}
 }

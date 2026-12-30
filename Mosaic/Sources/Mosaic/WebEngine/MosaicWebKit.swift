@@ -309,6 +309,38 @@ final class MosaicWebView: WKWebView {
 		setHorizontalRubberBanding(left: !canGoBack, right: !canGoForward)
 	}
 
+	private var isFocusedForPageInput: Bool {
+		guard let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) else { return false }
+		return responder === self || webInspector?.inspectorWebView.map { !responder.isDescendant(of: $0) } ?? true
+	}
+
+	private var isPageUnavailableForInput: Bool {
+		!isInteractivePage || (navigationDelegate as? MosaicWebViewDelegate)?.isProcessResponsive == false
+	}
+
+	private func validatedReservedShortcut(for event: NSEvent) -> (item: NSMenuItem, target: AnyObject)? {
+		guard let window,
+		      let item = CommandRegistry.windowShortcut(for: event)?.probeItem() ?? NSApp.mainMenu?.matchingKeyEquivalentItem(for: event),
+		      !item.yieldsToWebPage,
+		      let target = window.validatedTarget(for: item) else { return nil }
+		return (item, target)
+	}
+
+	override func performKeyEquivalent(with event: NSEvent) -> Bool {
+		if isFocusedForPageInput, isPageUnavailableForInput || validatedReservedShortcut(for: event) != nil {
+			return false
+		}
+		return super.performKeyEquivalent(with: event)
+	}
+
+	override func keyDown(with event: NSEvent) {
+		if isFocusedForPageInput, !event.modifierFlags.contains(.command), let match = validatedReservedShortcut(for: event) {
+			if window === NSApp.keyWindow, NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return }
+			if let action = match.item.action, NSApp.sendAction(action, to: match.target, from: match.item) { return }
+		}
+		super.keyDown(with: event)
+	}
+
 	override func scrollWheel(with event: NSEvent) {
 		guard let forwarded = pageOverlay.map({ $0.navigationSwipe.filterScrollWheel(event) }) ?? event else { return }
 		super.scrollWheel(with: forwarded)

@@ -88,9 +88,7 @@ final class FloatingGlassPanel: NSView, NSTextFieldDelegate {
 	}
 
 	override func performKeyEquivalent(with event: NSEvent) -> Bool {
-		if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-		   event.charactersIgnoringModifiers?.lowercased() == "w"
-		{
+		if event.shortcutModifiers == .command, event.shortcutKey == "w" {
 			cancelOperation(nil)
 			return true
 		}

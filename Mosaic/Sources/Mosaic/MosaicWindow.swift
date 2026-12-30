@@ -154,8 +154,10 @@ final class SpaceTintBackgroundView: NSView {
 
 @MainActor
 extension NSApplication {
-	func validatedTarget(for item: NSMenuItem, from sender: Any? = nil) -> AnyObject? {
-		guard let action = item.action, let target = target(forAction: action, to: nil, from: sender ?? item) as AnyObject? else { return nil }
+	func validate(target: AnyObject, for item: NSMenuItem) -> AnyObject? {
+		if item.menu?.autoenablesItems == false {
+			return item.isEnabled ? target : nil
+		}
 		if let validator = target as? any NSMenuItemValidation {
 			return validator.validateMenuItem(item) ? target : nil
 		}
@@ -165,6 +167,12 @@ extension NSApplication {
 		return target
 	}
 
+	func validatedTarget(for item: NSMenuItem, from sender: Any? = nil) -> AnyObject? {
+		guard let action = item.action,
+		      let target = target(forAction: action, to: item.target, from: sender ?? item) as AnyObject? else { return nil }
+		return validate(target: target, for: item)
+	}
+
 	func validatedTarget(forAction action: Selector, from sender: Any? = nil) -> AnyObject? {
 		validatedTarget(for: NSMenuItem(title: "", action: action, keyEquivalent: ""), from: sender)
 	}
@@ -172,6 +180,20 @@ extension NSApplication {
 	func activateSuppressingFullscreenRestore() {
 		(delegate as? MosaicAppDelegate)?.suppressFullscreenRestore()
 		activate()
+	}
+}
+
+@MainActor
+extension NSWindow {
+	func validatedTarget(for item: NSMenuItem, from sender: Any? = nil) -> AnyObject? {
+		guard let action = item.action else { return nil }
+		if item.target == nil,
+		   let local = firstResponder.flatMap({ sequence(first: $0, next: \.nextResponder).first { $0.responds(to: action) } })
+		   ?? ([self, delegate, windowController] as [AnyObject?]).compactMap(\.self).first(where: { $0.responds(to: action) })
+		{
+			return NSApp.validate(target: local, for: item)
+		}
+		return NSApp.validatedTarget(for: item, from: sender)
 	}
 }
 
@@ -191,11 +213,9 @@ final class MosaicWindow: NSWindow {
 		if super.performKeyEquivalent(with: event) {
 			return true
 		}
-		let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-		guard let key = event.charactersIgnoringModifiers?.lowercased(),
-		      let match = CommandRegistry.windowShortcuts.first(where: { $0.keyEquivalent == key && $0.modifierFlags == modifiers }) else { return false }
+		guard let match = CommandRegistry.windowShortcut(for: event) else { return false }
 		let probe = match.probeItem()
-		guard let target = NSApp.validatedTarget(for: probe) else { return false }
+		guard let target = validatedTarget(for: probe) else { return false }
 		return NSApp.sendAction(match.selector, to: target, from: probe)
 	}
 }
