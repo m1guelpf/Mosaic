@@ -102,8 +102,13 @@ extension CoreSuite {
 					try FileManager.default.setAttributes([.modificationDate: testBaseDate.addingTimeInterval(Double(index) * 60)], ofItemAtPath: url.path)
 				}
 
-				let entries = await DownloadManager(destinationDirectory: dir).loadRecentEntries(limit: 4)
+				let manager = DownloadManager(destinationDirectory: dir)
+				let entries = await manager.loadRecentEntries(limit: 4)
 				expectNoDifference(entries.map(\.filename), ["newest.dmg", "fourth.pdf", "third.png", "second.ipa"])
+
+				let tray = SidebarDownloadsTrayView(downloadManager: manager)
+				tray.updateContent(entries)
+				expectNoDifference(tray.rowsStack.arrangedSubviews.map(\.toolTip), ["second.ipa", "third.png", "fourth.pdf", "newest.dmg"])
 			}
 		}
 	}

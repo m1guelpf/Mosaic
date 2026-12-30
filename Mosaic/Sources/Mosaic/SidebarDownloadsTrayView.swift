@@ -362,6 +362,7 @@ final class SidebarDownloadsTrayView: NSView {
 	}
 
 	func updateContent(_ entries: [DownloadManager.RecentDownloadEntry]) {
+		let entries = entries.reversed()
 		let existing = rowsStack.arrangedSubviews.compactMap { $0 as? DownloadTrayRowView }
 		if !entries.isEmpty, existing.map(\.entry?.id) == entries.map(\.id) {
 			zip(existing, entries).forEach { $0.configure(with: $1, palette: palette) }
