@@ -15,6 +15,7 @@ enum ManifestNormalizerError: Error, LocalizedError, Equatable, Sendable {
 struct ManifestNormalizationResult: Equatable, Sendable {
 	let name: String
 	let version: String
+	let chromeID: String?
 	let metadata: ExtensionManifestMetadata
 }
 
@@ -118,6 +119,10 @@ enum ManifestNormalizer: Sendable {
 		      let mv = manifest["manifest_version"] as? NSNumber,
 		      CFGetTypeID(mv) != CFBooleanGetTypeID(), mv.intValue > 0 else { throw ManifestNormalizerError.missingRequiredFields }
 
+		let chromeID = (manifest["key"] as? String)
+			.flatMap { Data(base64Encoded: $0.filter { !$0.isWhitespace }) }
+			.flatMap { $0.isEmpty ? nil : CRX3Verifier.encodeExtensionID(from: CRX3Verifier.crxIDForPublicKey($0)) }
+
 		for key in benignStrippedKeys {
 			manifest.removeValue(forKey: key)
 		}
@@ -175,7 +180,7 @@ enum ManifestNormalizer: Sendable {
 		let workerInfo = metadata.needsCompatBridge ? applyCompatToManifest(&manifest) : nil
 		let hasIsolatedContentScripts = applyContentCleanupToManifest(&manifest).hasScripts
 
-		return (manifest, ManifestNormalizationResult(name: rawName, version: version, metadata: metadata), workerInfo, hasIsolatedContentScripts)
+		return (manifest, ManifestNormalizationResult(name: rawName, version: version, chromeID: chromeID, metadata: metadata), workerInfo, hasIsolatedContentScripts)
 	}
 
 	static func normalizeHostPermissionPattern(_ pattern: String) -> String {

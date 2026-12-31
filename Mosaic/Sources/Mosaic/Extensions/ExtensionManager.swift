@@ -129,6 +129,17 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	@ObservationIgnored private var profileIDByController: [ObjectIdentifier: UUID] = [:]
 	@ObservationIgnored private var runtimes: [UUID: ExtensionRuntime] = [:]
 	@ObservationIgnored private var activePopup: (extensionID: UUID, popover: NSPopover)?
+	@ObservationIgnored private var permissionPromptCount = 0 {
+		didSet {
+			if (oldValue > 0) != (permissionPromptCount > 0) {
+				activePopup?.popover.behavior = popupBehavior
+			}
+		}
+	}
+
+	private var popupBehavior: NSPopover.Behavior {
+		permissionPromptCount > 0 ? .applicationDefined : .transient
+	}
 	@ObservationIgnored private var pendingActionLoads: Set<UUID> = []
 	@ObservationIgnored private var isApplyingSiteAccess = false
 
@@ -538,8 +549,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		let extensionID = uuid(), folderName = extensionID.uuidString
 		let destURL = storageRoot.appending(path: folderName, directoryHint: .isDirectory)
 		do {
-			let chromeID = try await prepare(destURL)
+			let verifiedID = try await prepare(destURL)
 			let normalized = try await Task.detached(priority: .utility) { try ManifestNormalizer.normalizeDirectory(at: destURL) }.value
+			let chromeID = verifiedID ?? normalized.chromeID
 			let webExtension: WKWebExtension
 			do { webExtension = try await WKWebExtension(resourceBaseURL: destURL) }
 			catch { throw ExtensionInstallError.loadFailed(error.localizedDescription) }
@@ -1086,6 +1098,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	}
 
 	private func confirmPermission(title: String, message: String) async -> Bool {
+		permissionPromptCount += 1; defer { permissionPromptCount -= 1 }
 		if let permissionPromptHandler {
 			return await permissionPromptHandler(title, message)
 		}
@@ -1111,7 +1124,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		      let window = anchor.window, let popover = action.popupPopover else { return }
 
 		activePopup?.popover.close()
-		popover.behavior = .transient
+		popover.behavior = popupBehavior
 		popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
 		popover.contentViewController?.view.window?.sharingType = window.sharingType
 		activePopup = (id, popover)

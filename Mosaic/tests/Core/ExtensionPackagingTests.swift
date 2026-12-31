@@ -125,14 +125,14 @@ extension CoreSuite {
 				""".utf8).write(to: manifestURL)
 
 				let result = try ManifestNormalizer.normalizeDirectory(at: reqDir)
-				#expect(result.name == "Mosaic Sample Ext" && result.version == "2.1.0" && result.metadata.usesNativeMessaging)
+				#expect(result.name == "Mosaic Sample Ext" && result.version == "2.1.0" && result.chromeID == nil && result.metadata.usesNativeMessaging)
 				expectNoDifference(result.metadata.requiredPermissions, ["activeTab", "nativeMessaging", "sidePanel", "storage", "system.cpu"])
 				expectNoDifference(result.metadata.unsupportedPermissions, ["system.cpu"])
 
 				let rewritten = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
 				let csp = try #require(rewritten["content_security_policy"] as? [String: String])
 				expectNoDifference(csp["extension_pages"], "script-src 'self'; object-src 'none'")
-				#expect(rewritten["update_url"] == nil)
+				#expect(rewritten["update_url"] == nil && rewritten["key"] == nil)
 				let keptPerms = rewritten["permissions"] as? [String] ?? []
 				#expect(keptPerms.contains("nativeMessaging") && !keptPerms.contains("system.cpu"))
 
@@ -148,7 +148,7 @@ extension CoreSuite {
 				""".utf8).write(to: optDir.appending(path: "manifest.json"))
 
 				let optResult = try ManifestNormalizer.normalizeDirectory(at: optDir)
-				#expect(!optResult.metadata.usesNativeMessaging && optResult.metadata.hasServiceWorker)
+				#expect(!optResult.metadata.usesNativeMessaging && optResult.metadata.hasServiceWorker && optResult.chromeID == nil)
 				expectNoDifference(optResult.metadata.requiredPermissions, ["storage"])
 				expectNoDifference(optResult.metadata.compatPermissions, ["webNavigation"])
 				let freshCompat = try String(contentsOf: optDir.appending(path: ExtensionCompatScript.compatFilename), encoding: .utf8)
@@ -156,6 +156,25 @@ extension CoreSuite {
 				try ExtensionCompatScript.writeCompatScript(in: optDir, permissions: Set(optResult.metadata.compatPermissions), suppressInstall: true)
 				let reloadedCompat = try String(contentsOf: optDir.appending(path: ExtensionCompatScript.compatFilename), encoding: .utf8)
 				#expect(reloadedCompat.contains("\"suppressInstall\":true"))
+			}
+		}
+
+		@Test func `ManifestNormalizer derives chromeID from manifest key before stripping it`() throws {
+			let der = P256.Signing.PrivateKey().publicKey.derRepresentation
+			let expectedID = CRX3Verifier.encodeExtensionID(from: CRX3Verifier.crxIDForPublicKey(der))
+			let wrappedKey = der.base64EncodedString(options: .lineLength64Characters)
+
+			try withTempDirectory("mosaic-manifest-key") { dir in
+				let manifestURL = dir.appending(path: "manifest.json")
+				for (key, expected): (String?, String?) in [(wrappedKey, expectedID), ("   ", nil), ("MIIBIjAN...", nil), (nil, nil)] {
+					var json: [String: Any] = ["manifest_version": 3, "name": "Key Ext", "version": "1.0.0"]
+					if let key { json["key"] = key }
+					try JSONSerialization.data(withJSONObject: json).write(to: manifestURL)
+					let result = try ManifestNormalizer.normalizeDirectory(at: dir)
+					#expect(result.chromeID == expected)
+					let rewritten = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+					#expect(rewritten["key"] == nil)
+				}
 			}
 		}
 

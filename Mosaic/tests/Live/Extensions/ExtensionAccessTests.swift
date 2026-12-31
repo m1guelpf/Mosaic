@@ -202,5 +202,79 @@ extension LiveSuite {
 				#expect(!context.hasPermission(.activeTab))
 			}
 		}
+
+		@Test func actionPopoverStaysOpenAcrossPermissionPromptSheetAndOverlappingPrompts() async throws {
+			let profile = try await ExtensionHarness.seededProfileID()
+			let window = KeyTestWindow(contentRect: NSRect(x: -8000, y: -8000, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+			window.isReleasedWhenClosed = false
+			let anchor = NSView(frame: NSRect(x: 20, y: 20, width: 26, height: 26))
+			window.contentView?.addSubview(anchor)
+			hideTestWindow(window)
+			defer { window.orderOut(nil) }
+
+			let host = TestExtensionTabHost(profileID: profile)
+			host.hostWindow = window
+			let tabID = try #require(host.activeTabID)
+
+			try await ExtensionHarness.withUnpacked(files: [
+				"manifest.json": #"{"manifest_version":3,"name":"Popup Perm","version":"1","optional_permissions":["cookies"],"optional_host_permissions":["https://api.example.invalid/*"],"action":{"default_popup":"popup.html"}}"#,
+				"popup.html": "<body>Popup</body>",
+			], browserHost: host) { ext in
+				let context = try #require(ext.wkContext)
+				let tab = try #require(context.openTabs.first as? MosaicExtensionTabAdapter)
+				defer { context.action(for: tab)?.closePopup() }
+
+				ext.manager.triggerAction(for: ext.record.id, profileID: profile, activeTabID: tabID, relativeTo: anchor)
+				let popover = try #require(context.action(for: tab)?.popupPopover)
+				#expect(await eventually { popover.isShown })
+				#expect(popover.behavior == .transient)
+
+				let popup = try #require(context.action(for: tab)?.popupWebView)
+				#expect(await eventually { !popup.isLoading && popup.url != nil })
+
+				// 1. Real NSAlert sheet keeps the popover open and runs the post-permission continuation.
+				let requestTask = Task { @MainActor in
+					try await popup.asyncJS("""
+					const granted = await browser.permissions.request({ permissions: ["cookies"] });
+					return granted && await browser.permissions.contains({ permissions: ["cookies"] });
+					""") as Bool?
+				}
+				#expect(await eventually { window.attachedSheet != nil })
+				let sheet = try #require(window.attachedSheet)
+				#expect(popover.isShown && popover.behavior == .applicationDefined)
+				try #require(sheet.contentView?.recursiveSubviews.compactMap { $0 as? NSButton }.first { $0.title == "Allow" }).performClick(nil)
+				#expect(try await requestTask.value == true)
+				#expect(popover.isShown && popover.behavior == .transient)
+
+				// 2. Overlapping prompts keep .applicationDefined until the last prompt finishes.
+				let gates = [TestGate(), TestGate()]
+				var nextGate = 0
+				ext.manager.permissionPromptHandler = { _, _ in
+					let gate = gates[nextGate]; nextGate += 1
+					await gate.waitAndPass()
+					return true
+				}
+				let pattern = try WKWebExtension.MatchPattern(string: "https://api.example.invalid/*")
+				context.setPermissionStatus(.unknown, for: .cookies)
+
+				let first = Task { @MainActor in
+					await withCheckedContinuation { cont in
+						ext.manager.webExtensionController(ext.controller, promptForPermissions: [.cookies], in: tab, for: context) { allowed, _ in cont.resume(returning: allowed) }
+					}
+				}
+				let second = Task { @MainActor in
+					await withCheckedContinuation { cont in
+						ext.manager.webExtensionController(ext.controller, promptForPermissionMatchPatterns: [pattern], in: tab, for: context) { allowed, _ in cont.resume(returning: allowed) }
+					}
+				}
+				for gate in gates { await gate.waitUntilEntered() }
+				#expect(popover.behavior == .applicationDefined)
+
+				gates[0].release()
+				#expect(await first.value == [.cookies] && popover.behavior == .applicationDefined)
+				gates[1].release()
+				#expect(await second.value == [pattern] && popover.behavior == .transient && popover.isShown)
+			}
+		}
 	}
 }

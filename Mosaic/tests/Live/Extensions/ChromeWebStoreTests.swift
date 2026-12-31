@@ -1,6 +1,7 @@
 import os
 import WebKit
 import Testing
+import CryptoKit
 import Foundation
 @testable import Mosaic
 import Dependencies
@@ -250,6 +251,46 @@ extension LiveSuite {
 
 				await manager.uninstall(scopedRecord.id)
 				await manager.uninstall(activeRecord.id)
+			}
+		}
+
+		@Test func `Unpacked install pins chromeID from manifest key while CRX signature keeps precedence`() async throws {
+			let der = P256.Signing.PrivateKey().publicKey.derRepresentation
+			let manifestKey = der.base64EncodedString()
+			let keyID = CRX3Verifier.encodeExtensionID(from: CRX3Verifier.crxIDForPublicKey(der))
+			let (crxData, crxID) = try CRX3Fixture.buildSigned(files: [
+				"manifest.json": #"{"manifest_version":3,"name":"CRX Precedence","version":"1.0","key":"\#(manifestKey)"}"#,
+			])
+			#expect(crxID != keyID)
+
+			try await withTempDirectory("mosaic-unpacked-key") { tempRoot in
+				let sourceDir = tempRoot.appending(path: "src", directoryHint: .isDirectory)
+				try ExtensionHarness.writeFiles([
+					"manifest.json": """
+					{
+					  "manifest_version": 3, "name": "Pinned Unpacked", "version": "1.0",
+					  "key": "\(manifestKey)",
+					  "web_accessible_resources": [{ "resources": ["auth/callback.html"], "matches": ["<all_urls>"] }]
+					}
+					""",
+					"auth/callback.html": "<html><body>cb</body></html>",
+				], to: sourceDir)
+
+				let profileID = try await ExtensionHarness.seededProfileID()
+				let manager = ExtensionManager(storageRoot: tempRoot.appending(path: "store"), notifications: TestNotificationClient()) { _ in crxData }
+				manager.dataStoreProvider = { _ in .nonPersistent() }
+				defer { manager.stop() }
+
+				let unpacked = try await manager.installUnpacked(from: sourceDir, profileID: profileID)
+				let unpackedCtx = try #require(manager.controller(for: profileID).extensionContexts.first { $0.uniqueIdentifier == unpacked.id.uuidString })
+				#expect(unpacked.chromeID == keyID)
+				#expect(unpackedCtx.baseURL.absoluteString == "chrome-extension://\(keyID)/")
+				let callback = URL(string: "chrome-extension://\(keyID)/auth/callback.html?code=1")!
+				#expect(manager.resolveExtensionNavigationURL(callback, profileID: profileID) == callback)
+
+				let crx = try await manager.installFromChromeWebStore(crxID, profileID: profileID)
+				let crxCtx = try #require(manager.controller(for: profileID).extensionContexts.first { $0.uniqueIdentifier == crx.id.uuidString })
+				#expect(crx.chromeID == crxID && crxCtx.baseURL.absoluteString == "chrome-extension://\(crxID)/")
 			}
 		}
 	}

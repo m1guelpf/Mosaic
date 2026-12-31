@@ -292,6 +292,7 @@ final class TestNotificationClient: NotificationCenterClient {
 @MainActor
 final class TestExtensionTabHost: ExtensionBrowserHost {
 	let profileID: UUID
+	var hostWindow: NSWindow?
 	var tabIDs: [UUID]
 	var activeTabID: UUID?
 	var webViews: [UUID: WKWebView] = [:]
@@ -305,7 +306,7 @@ final class TestExtensionTabHost: ExtensionBrowserHost {
 	}
 
 	func extensionHostWindow() -> NSWindow? {
-		nil
+		hostWindow
 	}
 
 	func extensionTabIDs(for pid: UUID) -> [UUID] {
