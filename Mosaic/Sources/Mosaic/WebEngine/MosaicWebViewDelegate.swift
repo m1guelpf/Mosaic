@@ -409,7 +409,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 			webView.reload()
 		} else if resumed {
 			webView.allowMediaIfReady()
-			webView.pageOverlay?.findBar.resumePendingSearch()
+			webView.find.resumePendingSearch()
 			if !isPrivate, let host = webView.url.flatMap(WebNotificationManager.eligibleHost(for:)) {
 				runtime.notificationManager?.syncPermission(for: host, profileID: profileID, on: webView, live: true)
 			}
@@ -542,7 +542,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	func webView(_ webView: WKWebView, didCommit _: WKNavigation!) {
-		self.webView.pageOverlay?.findBar.invalidateSearch()
+		self.webView.find.invalidateSearch()
 		cancelTrustEvaluation()
 		pendingServerTrust = nil
 		self.webView.hasCommittedNavigation = true
@@ -570,7 +570,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 
 	func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
 		if isCurrentNavigation(navigation) {
-			self.webView.pageOverlay?.findBar.resumePendingSearch()
+			self.webView.find.resumePendingSearch()
 			self.webView.translation.handleDidFinish()
 		}
 		guard isCurrentNavigation(navigation),
@@ -756,7 +756,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	func handleWebContentProcessDidTerminate(_ webView: WKWebView, reason: MosaicProcessTerminationReason) {
-		self.webView.pageOverlay?.findBar.invalidateSearch()
+		self.webView.find.invalidateSearch()
 		self.webView.translation.reset()
 		isProcessResponsive = true
 		self.webView.hasCommittedNavigation = false

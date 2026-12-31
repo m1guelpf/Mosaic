@@ -454,12 +454,13 @@ final class PageOverlayView: NSView {
 		overlayObservation = nil
 		model.webView = webView
 		model.overlayState = webView?.overlayState
-		if webView != nil {
-			overlayObservation = observe { [weak self] in self?.syncVisibility() }
-		}
 		navigationSwipe.retarget(webView)
 		findBar.retarget(webView)
-		syncVisibility()
+		if webView != nil {
+			overlayObservation = observe { [weak self] in self?.syncVisibility() }
+		} else {
+			syncVisibility()
+		}
 	}
 
 	func applyPalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
@@ -477,14 +478,12 @@ final class PageOverlayView: NSView {
 		errorHost.isHidden = !showingError
 		bannerHost.isHidden = (model.overlayState?.banner == nil)
 		navigationSwipe.setErrorOverlayVisible(showingError)
-		if showingError {
-			findBar.dismiss()
-			if let webView = model.webView,
-			   let firstResponder = window?.firstResponder as? NSView,
-			   firstResponder.isDescendant(of: webView)
-			{
-				window?.makeFirstResponder(nil)
-			}
+		if showingError,
+		   let webView = model.webView,
+		   let firstResponder = window?.firstResponder as? NSView,
+		   firstResponder.isDescendant(of: webView)
+		{
+			window?.makeFirstResponder(nil)
 		}
 	}
 }

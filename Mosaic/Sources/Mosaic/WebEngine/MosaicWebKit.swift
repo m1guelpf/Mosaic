@@ -163,6 +163,7 @@ final class MosaicEngineRuntime {
 		webView.translation.reset(clearSiteContinuation: true)
 		notificationManager?.removeNotifications(for: webView)
 		webView.closeImmediately()
+		webView.find.dismiss()
 	}
 
 	func makeConfiguration(
@@ -242,6 +243,7 @@ final class MosaicWebView: WKWebView {
 	let overlayState = PageOverlayState()
 	var lastMainFrameHTTPStatus: Int?
 	let translation = PageTranslationController()
+	let find = PageFindController()
 
 	var isInFullscreenSession: Bool {
 		fullscreenState != .notInFullscreen
@@ -274,6 +276,9 @@ final class MosaicWebView: WKWebView {
 				willChangeValue(for: \.displayedURL)
 			}
 			overlayState.error = newValue
+			if newValue != nil {
+				find.dismiss()
+			}
 			if oldURL != nextURL {
 				didChangeValue(for: \.displayedURL)
 			}
@@ -290,6 +295,7 @@ final class MosaicWebView: WKWebView {
 	override init(frame: CGRect = .zero, configuration: WKWebViewConfiguration) {
 		super.init(frame: frame, configuration: configuration)
 		translation.webView = self
+		find.webView = self
 		allowsMagnification = true
 		isInspectable = true
 		setMayStartMediaWhenInWindow(false)

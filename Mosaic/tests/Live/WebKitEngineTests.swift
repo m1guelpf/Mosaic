@@ -506,39 +506,100 @@ extension LiveSuite {
 			}
 		}
 
-		@Test func `Find follows the active tab through suspension and Peek`() async throws {
+		@Test func `Find state is isolated per tab through switching, background changes, suspension, and Peek`() async throws {
 			let store = BrowserStore.makePrivate()
 			try await withMainWindow(store: store) { controller, pool, window in
 				let url = URL(string: "about:blank")!
 				let first = try #require(controller.openTab(url: url))
 				await first.session.waitUntilReady()
-				let view = first.session.webView
-				view.loadHTMLString("<p>one one one</p>", baseURL: nil)
-				await view.waitUntilLoaded()
+				let view1 = first.session.webView
+				view1.loadHTMLString("<p>one one one</p>", baseURL: nil)
+				await view1.waitUntilLoaded()
+
 				let second = try #require(controller.openTab(url: url))
 				await second.session.waitUntilReady()
-				try #require(await pool.suspendTab(first.tab.id))
+				let view2 = second.session.webView
+				view2.loadHTMLString("<p>two TWO</p>", baseURL: nil)
+				await view2.waitUntilLoaded()
 
-				controller.handlePageAction(.findInPage, sender: nil)
 				let bar = controller.pageOverlay.findBar
-				let editor = try #require(window.firstResponder as? NSTextView)
-				editor.insertText("one", replacementRange: editor.selectedRange())
-				controller.focusTabForDialog(first.tab.id)
-				controller.handlePageAction(.findPrevious, sender: nil)
-				#expect(await eventually { view.isInteractivePage && view.window != nil })
-				#expect(await eventually { (try? await view.js("getSelection().anchorOffset") as Int?) == 8 })
+				let input = try #require(bar.recursiveSubviews.compactMap { $0 as? NSTextField }.first { $0.isEditable })
+				let status = try #require(bar.recursiveSubviews.compactMap { $0 as? NSTextField }.first { !$0.isEditable })
+				let caseButton = try #require(bar.recursiveSubviews.compactMap { $0 as? NSButton }.first { $0.title == "Aa" })
 
+				// Search on Tab 1 and move to the second match.
+				controller.focusTabForDialog(first.tab.id)
+				controller.handlePageAction(.findInPage, sender: nil)
+				let editor1 = try #require(window.firstResponder as? NSTextView)
+				editor1.insertText("one", replacementRange: editor1.selectedRange())
+				controller.handlePageAction(.findNext, sender: nil)
+				#expect(await eventually { (try? await view1.js("getSelection().anchorOffset") as Int?) == 4 })
+
+				// Switching to Tab 2 hides the Find bar and does not carry over Tab 1's query.
+				controller.focusTabForDialog(second.tab.id)
+				#expect(!bar.isVisible && !bar.hasActiveSearch && !controller.validatePageAction(.findNext))
+				#expect(input.stringValue.isEmpty)
+
+				// Tab 2 maintains an independent query and case-sensitivity toggle.
+				controller.handlePageAction(.findInPage, sender: nil)
+				#expect(input.stringValue.isEmpty)
+				let editor2 = try #require(window.firstResponder as? NSTextView)
+				editor2.insertText("TWO", replacementRange: editor2.selectedRange())
+				caseButton.sendAction(caseButton.action, to: caseButton.target)
+				#expect(await eventually { (try? await view2.js("getSelection().anchorOffset") as Int?) == 4 })
+				#expect(view2.find.isCaseSensitive && !view1.find.isCaseSensitive)
+
+				// Switching back to Tab 1 restores Tab 1's Find bar, query, case mode, and active match without jumping.
+				controller.focusTabForDialog(first.tab.id)
+				#expect(bar.isVisible && bar.hasActiveSearch && input.stringValue == "one" && status.isHidden)
+				#expect(try await view1.js("getSelection().anchorOffset") as Int? == 4)
+				controller.handlePageAction(.findNext, sender: nil)
+				#expect(await eventually { (try? await view1.js("getSelection().anchorOffset") as Int?) == 8 })
+
+				// No-match status is tracked per tab and clears when a background tab navigates.
+				controller.focusTabForDialog(second.tab.id)
+				#expect(bar.isVisible && input.stringValue == "TWO")
+				controller.handlePageAction(.findInPage, sender: nil)
+				let editor2Again = try #require(window.firstResponder as? NSTextView)
+				editor2Again.insertText("missing", replacementRange: editor2Again.selectedRange())
+				#expect(await eventually { !status.isHidden })
+
+				controller.focusTabForDialog(first.tab.id)
+				#expect(bar.isVisible && input.stringValue == "one" && status.isHidden)
+
+				controller.focusTabForDialog(second.tab.id)
+				#expect(bar.isVisible && input.stringValue == "missing" && !status.isHidden)
+
+				controller.focusTabForDialog(first.tab.id)
+				view2.loadHTMLString("<p>fresh document</p>", baseURL: nil)
+				await view2.waitUntilLoaded()
+				controller.focusTabForDialog(second.tab.id)
+				#expect(bar.isVisible && input.stringValue == "missing" && status.isHidden)
+
+				// Background page error clears the background tab's Find session.
+				controller.focusTabForDialog(first.tab.id)
+				view2.pageError = .http(500, url: URL(string: "https://example.com/")!, isProvisional: false)
+				controller.focusTabForDialog(second.tab.id)
+				#expect(!bar.isVisible)
+				#expect((window.firstResponder as? NSView)?.isDescendant(of: view2) != true)
+				view2.pageError = nil
+				#expect(!bar.isVisible)
+
+				// Returning to a suspended tab restores its Find bar and queues find commands until resumed.
+				try #require(await pool.suspendTab(first.tab.id))
+				controller.focusTabForDialog(first.tab.id)
+				#expect(bar.isVisible && input.stringValue == "one")
+				controller.handlePageAction(.findPrevious, sender: nil)
+				#expect(await eventually { view1.isInteractivePage && view1.window != nil })
+				#expect(await eventually { (try? await view1.js("getSelection().anchorOffset") as Int?) == 4 })
+
+				// Peek maintains its own isolated Find bar independent of the underlying tab.
 				controller.presentPeek(url: url, profileID: first.tab.profileID)
 				controller.handlePageAction(.findInPage, sender: nil)
 				let peekBar = controller.activePageOverlay.findBar
 				#expect(peekBar !== bar && peekBar.isVisible && !peekBar.hasActiveSearch)
 				controller.cancelOperation(nil)
 				#expect(!peekBar.isVisible && bar.hasActiveSearch && controller.hasOpenPeek(for: first.tab.id))
-
-				second.session.webView.pageError = .http(500, url: URL(string: "https://example.com/")!, isProvisional: false)
-				controller.focusTabForDialog(second.tab.id)
-				#expect(!bar.isVisible)
-				#expect((window.firstResponder as? NSView)?.isDescendant(of: second.session.webView) != true)
 			}
 		}
 
@@ -567,15 +628,19 @@ extension LiveSuite {
 				page.outlineView.selectRowIndexes(IndexSet(integer: rowA), byExtendingSelection: false)
 				#expect(await eventually { isFirstResponderInside(webViewA) })
 
-				// Find bar keeps keyboard focus across tab switches.
+				// Switching away from a tab with an open Find bar hides it and focuses the new tab's web view;
+				// switching back restores the Find bar while keeping focus on the web view.
 				let findBar = controller.pageOverlay.findBar
 				controller.handlePageAction(.findInPage, sender: nil)
-				#expect(isFirstResponderInside(findBar))
+				#expect(findBar.isVisible && isFirstResponderInside(findBar))
 				store.selectTab(tabB.id)
 				#expect(await eventually { webViewB.superview === controller.webHost })
-				#expect(isFirstResponderInside(findBar))
+				#expect(!findBar.isVisible && isFirstResponderInside(webViewB))
+				store.selectTab(tabA.id)
+				#expect(await eventually { webViewA.superview === controller.webHost })
+				#expect(findBar.isVisible && isFirstResponderInside(webViewA))
 				findBar.dismiss()
-				#expect(isFirstResponderInside(webViewB))
+				#expect(!findBar.isVisible && isFirstResponderInside(webViewA))
 
 				// Command palette keeps keyboard focus across background tab switches.
 				controller.presentCommandPalette(mode: .openLocation)

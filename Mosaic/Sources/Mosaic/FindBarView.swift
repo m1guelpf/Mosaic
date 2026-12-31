@@ -2,32 +2,127 @@ import AppKit
 import WebKit
 import WebKitSPI
 import SnapKit
+import Observation
+import SwiftNavigation
 
 @MainActor
-final class FindBarView: NSView, NSTextFieldDelegate {
-	private let textField = NSTextField()
-	private let statusLabel = NSTextField(labelWithString: "No match")
-	private let caseButton = NSButton()
+@Observable
+final class PageFindController {
 	private enum SearchState {
 		case idle
 		case pending(backwards: Bool)
 		case active(UInt)
 	}
 
-	private weak var targetWebView: MosaicWebView?
-	private var isCaseSensitive = false
-	private var searchState: SearchState = .idle
-	private var searchGeneration: UInt = 0
+	@ObservationIgnored weak var webView: MosaicWebView?
+	@ObservationIgnored private var searchState: SearchState = .idle
+	@ObservationIgnored private var searchGeneration: UInt = 0
+
+	private(set) var isVisible = false
+	private(set) var query = ""
+	private(set) var isCaseSensitive = false
+	private(set) var showsNoMatch = false
+
+	var canFind: Bool {
+		webView.map { !$0.isClosedPage && $0.pageError == nil } ?? false
+	}
+
+	var hasActiveSearch: Bool {
+		isVisible && canFind && !query.isEmpty
+	}
+
+	func present() {
+		guard canFind else { return }
+		isVisible = true
+		if case .idle = searchState, hasActiveSearch {
+			find()
+		}
+	}
+
+	@discardableResult
+	func dismiss() -> Bool {
+		guard isVisible else { return false }
+		isVisible = false
+		endFind()
+		return true
+	}
+
+	func setQuery(_ newQuery: String) {
+		query = newQuery
+		find()
+	}
+
+	func syncCommittedQuery(_ committed: String) {
+		guard query != committed else { return }
+		query = committed
+		invalidateSearch()
+	}
+
+	func toggleCaseSensitive() {
+		isCaseSensitive.toggle()
+		find()
+	}
+
+	func find(backwards: Bool = false) {
+		guard hasActiveSearch, let webView else {
+			endFind()
+			return
+		}
+		guard webView.isInteractivePage, webView.hasCommittedNavigation else {
+			searchState = .pending(backwards: backwards)
+			showsNoMatch = false
+			return
+		}
+		let config = WKFindConfiguration()
+		config.backwards = backwards
+		config.caseSensitive = isCaseSensitive
+		config.wraps = true
+		searchGeneration &+= 1
+		let generation = searchGeneration
+		searchState = .active(generation)
+		webView.find(query, configuration: config) { [weak self] result in
+			guard let self, case .active(generation) = self.searchState else { return }
+			self.showsNoMatch = !result.matchFound
+		}
+	}
+
+	func invalidateSearch() {
+		guard case .active = searchState else { return }
+		searchState = .idle
+		showsNoMatch = false
+	}
+
+	func resumePendingSearch() {
+		guard case let .pending(backwards) = searchState else { return }
+		find(backwards: backwards)
+	}
+
+	private func endFind() {
+		if case .active = searchState, let webView, webView.isInteractivePage {
+			webView.hideFindUI()
+		}
+		searchState = .idle
+		showsNoMatch = false
+	}
+}
+
+@MainActor
+final class FindBarView: NSView, NSTextFieldDelegate {
+	private let textField = NSTextField()
+	private let statusLabel = NSTextField(labelWithString: "No match")
+	private let caseButton = NSButton()
+	private weak var controller: PageFindController?
+	private var observation: ObserveToken?
 	private let visibilityAnimation = LayerAnimationSession()
 
 	private(set) var isVisible = false
 
 	var canFind: Bool {
-		targetWebView.map { !$0.isClosedPage && $0.pageError == nil } ?? false
+		controller?.canFind ?? false
 	}
 
 	var hasActiveSearch: Bool {
-		isVisible && canFind && !textField.stringValue.isEmpty
+		controller?.hasActiveSearch ?? false
 	}
 
 	override init(frame frameRect: NSRect) {
@@ -64,10 +159,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 		caseButton.toolTip = "Match Case"
 		caseButton.snp.makeConstraints { $0.width.equalTo(24); $0.height.equalTo(22) }
 		caseButton.onAction { [weak self] in
-			guard let self else { return }
-			self.isCaseSensitive.toggle()
-			self.updateCaseButtonStyle()
-			self.find()
+			self?.controller?.toggleCaseSensitive()
 		}
 		updateCaseButtonStyle()
 
@@ -114,107 +206,88 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 	}
 
 	func present() {
-		guard canFind else { return }
-		if !isVisible {
-			setVisible(true)
-		}
-		if case .idle = searchState, hasActiveSearch {
-			find()
-		}
+		guard let controller, controller.canFind else { return }
+		controller.present()
+		sync(animated: true)
 		window?.focus(textField)
 		textField.currentEditor()?.selectAll(nil)
 	}
 
 	func retarget(_ webView: MosaicWebView?) {
-		endFind()
-		targetWebView = webView
-		if !canFind {
-			dismiss()
-		} else if hasActiveSearch {
-			find()
+		let next = webView?.find
+		if controller === next, (next == nil) == (observation == nil) {
+			return
+		}
+		let previous = controller
+		controller = nil
+		observation?.cancel()
+		observation = nil
+		if let firstResponder = window?.firstResponder as? NSView, firstResponder.isDescendant(of: self) {
+			window?.makeFirstResponder(nil)
+		}
+		previous?.syncCommittedQuery(textField.stringValue)
+
+		controller = next
+		guard let next else {
+			sync(animated: false)
+			return
+		}
+		var isInitial = true
+		observation = observe { [weak self, weak next] in
+			guard let self, let next, self.controller === next else { return }
+			self.sync(animated: !isInitial)
+			isInitial = false
 		}
 	}
 
 	func findNext() {
-		hasActiveSearch ? find() : present()
+		hasActiveSearch ? controller?.find() : present()
 	}
 
 	func findPrevious() {
-		hasActiveSearch ? find(backwards: true) : present()
+		hasActiveSearch ? controller?.find(backwards: true) : present()
 	}
 
 	@discardableResult
 	func dismiss() -> Bool {
-		guard isVisible else { return false }
-		endFind()
-		setVisible(false)
-		if let firstResponder = window?.firstResponder as? NSView, firstResponder.isDescendant(of: self) {
-			if !canFind || window?.focus(targetWebView) != true {
-				window?.makeFirstResponder(nil)
-			}
-		}
+		let dismissed = controller?.dismiss() == true
+		guard dismissed || isVisible else { return false }
+		sync(animated: true)
 		return true
 	}
 
-	private func setVisible(_ visible: Bool) {
-		isVisible = visible
-		animateSlideFade(visible: visible, offsetY: (8, 6), session: visibilityAnimation, keyPrefix: "findBar")
-	}
-
-	func invalidateSearch() {
-		guard case .active = searchState else { return }
-		searchState = .idle
-		statusLabel.isHidden = true
-	}
-
-	func resumePendingSearch() {
-		guard case let .pending(backwards) = searchState else { return }
-		find(backwards: backwards)
-	}
-
-	private func endFind() {
-		if case .active = searchState, let webView = targetWebView, webView.isInteractivePage {
-			webView.hideFindUI()
+	private func sync(animated: Bool) {
+		let visible = controller?.isVisible ?? false
+		let query = controller?.query ?? ""
+		if textField.stringValue != query {
+			textField.stringValue = query
 		}
-		searchState = .idle
-		statusLabel.isHidden = true
+		statusLabel.isHidden = !(controller?.showsNoMatch ?? false)
+		updateCaseButtonStyle()
+		if isVisible != visible || !animated {
+			isVisible = visible
+			animateSlideFade(visible: visible, offsetY: (8, 6), animated: animated, session: visibilityAnimation, keyPrefix: "findBar")
+		}
+		if !visible, let firstResponder = window?.firstResponder as? NSView, firstResponder.isDescendant(of: self) {
+			if !canFind || window?.focus(controller?.webView) != true {
+				window?.makeFirstResponder(nil)
+			}
+		}
 	}
 
 	private func updateCaseButtonStyle() {
+		let isCaseSensitive = controller?.isCaseSensitive ?? false
 		caseButton.contentTintColor = isCaseSensitive ? .controlAccentColor : .secondaryLabelColor
 		caseButton.layer?.backgroundColor = (isCaseSensitive ? NSColor.controlAccentColor.withAlphaComponent(0.16) : .clear).cgColor
 	}
 
-	private func find(backwards: Bool = false) {
-		guard hasActiveSearch, let webView = targetWebView else {
-			endFind()
-			return
-		}
-		guard webView.isInteractivePage, webView.hasCommittedNavigation else {
-			searchState = .pending(backwards: backwards)
-			statusLabel.isHidden = true
-			return
-		}
-		let config = WKFindConfiguration()
-		config.backwards = backwards
-		config.caseSensitive = isCaseSensitive
-		config.wraps = true
-		searchGeneration &+= 1
-		let generation = searchGeneration
-		searchState = .active(generation)
-		webView.find(textField.stringValue, configuration: config) { [weak self] result in
-			guard let self, case .active(generation) = self.searchState else { return }
-			self.statusLabel.isHidden = result.matchFound
-		}
-	}
-
 	func controlTextDidChange(_: Notification) {
-		find()
+		controller?.setQuery(textField.stringValue)
 	}
 
 	func control(_: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
 		if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-			find(backwards: NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
+			controller?.find(backwards: NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
 			return true
 		}
 		if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
