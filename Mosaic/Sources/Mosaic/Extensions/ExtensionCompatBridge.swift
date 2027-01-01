@@ -105,7 +105,7 @@ final class ExtensionCompatBridge {
 	var registrations: [UUID: Registration] = [:]
 	var webSockets: [SocketKey: ActiveWebSocket] = [:]
 	var webSocketSession: URLSession?
-	var fetchSession: URLSession?
+	let fetchSession = BrowserFetchSession(limit: .complete(16 * 1024 * 1024))
 	private var portsByExtension: [UUID: [ObjectIdentifier: WKWebExtension.MessagePort]] = [:]
 	private var authListeningPorts: Set<ObjectIdentifier> = []
 	private var portWaiters: [UUID: [Int: @MainActor () -> Void]] = [:]

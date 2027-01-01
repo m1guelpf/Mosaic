@@ -183,7 +183,6 @@ enum MCPToolCatalog: Sendable {
 @MainActor
 @Observable
 final class MCPBridgeController {
-	private static let maxFetchBytes = 1024 * 1024
 	private static let maxUploadBytes: Int64 = 100 * 1024 * 1024
 
 	private(set) var isRunning = false
@@ -202,7 +201,7 @@ final class MCPBridgeController {
 	@ObservationIgnored var handoffTimeout: Duration = MCPHandoffStore.defaultWaitTimeout
 	@ObservationIgnored private let socketPath: String
 	@ObservationIgnored private var server: MCPUnixServer?
-	@ObservationIgnored private var fetchSession: URLSession?
+	@ObservationIgnored private let fetchSession = BrowserFetchSession(limit: .prefix(1024 * 1024))
 	@ObservationIgnored private var prewarmTask: Task<Void, Never>?
 	@ObservationIgnored private let isolatedWorld = WKContentWorld.world(name: "build.miguel.Mosaic.mcp")
 
@@ -269,8 +268,7 @@ final class MCPBridgeController {
 		prewarmTask = nil
 		server?.stop()
 		server = nil
-		fetchSession?.invalidateAndCancel()
-		fetchSession = nil
+		fetchSession.cancelAll()
 		activeSocketPath = nil
 		isRunning = false
 		snapshotCache.clearAll()
@@ -537,45 +535,8 @@ final class MCPBridgeController {
 		guard let dataStore = host.mcpDataStore(spaceID: spaceID) else {
 			throw MCPToolError(message: spaceID == nil ? "no active space" : "space not found")
 		}
-		let cookieStore = dataStore.httpCookieStore
-		var request = URLRequest(url: url)
-		request.httpMethod = "GET"
-		request.setValue(ExtensionCompatBridge.defaultBrowserUserAgent, forHTTPHeaderField: "User-Agent")
-		ExtensionCompatBridge.applyCookies(await cookieStore.allCookies(), for: url, to: &request)
-
-		let delegate = FetchRedirectDelegate { _, response, nextRequest in
-			await ExtensionCompatBridge.redirectRequest(from: response, to: nextRequest, cookieStore: cookieStore)
-		}
-		let session = fetchSession ?? {
-			let s = ExtensionCompatBridge.makeCookielessFetchSession()
-			fetchSession = s
-			return s
-		}()
-
-		let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
-		var completed = false
-		defer {
-			if !completed {
-				bytes.task.cancel()
-			}
-		}
-		guard let http = response as? HTTPURLResponse else { throw MCPToolError(message: "non-HTTP response") }
-
-		var data = Data()
-		if http.expectedContentLength > 0 {
-			data.reserveCapacity(min(Int(http.expectedContentLength), Self.maxFetchBytes))
-		}
-		var truncated = false
-		for try await byte in bytes {
-			if data.count >= Self.maxFetchBytes {
-				truncated = true
-				break
-			}
-			data.append(byte)
-		}
-		if !truncated {
-			completed = true
-		}
+		let response = try await fetchSession.fetch(URLRequest(url: url), cookies: dataStore.httpCookieStore)
+		let (http, data, truncated) = (response.http, response.data, response.truncated)
 
 		let contentType = http.value(forHTTPHeaderField: "Content-Type")
 		var result: [String: Value] = ["status": .int(http.statusCode), "url": .string((http.url ?? url).absoluteString)]

@@ -1,25 +1,9 @@
 import WebKit
 import Foundation
-import Synchronization
 
 extension ExtensionCompatBridge {
-	private static let maxFetchResponseBytes = 16 * 1024 * 1024
 	private static let strippedRequestHeaders: Set<String> = ["host", "content-length", "connection", "cookie", "accept-encoding"]
 	private static let strippedResponseHeaders: Set<String> = ["set-cookie", "set-cookie2", "content-encoding", "content-length", "transfer-encoding"]
-	static let defaultBrowserUserAgent =
-		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) \(MosaicEngineRuntime.safariUserAgentToken)"
-
-	static func makeCookielessFetchSession() -> URLSession {
-		let cfg = URLSessionConfiguration.ephemeral
-		cfg.httpShouldSetCookies = false
-		cfg.httpCookieAcceptPolicy = .never
-		cfg.httpCookieStorage = nil
-		cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-		cfg.urlCache = nil
-		cfg.timeoutIntervalForRequest = 30
-		cfg.timeoutIntervalForResource = 60
-		return URLSession(configuration: cfg)
-	}
 
 	func cleanupWebSockets(for portKey: ObjectIdentifier) {
 		for key in webSockets.keys where key.portKey == portKey {
@@ -32,7 +16,7 @@ extension ExtensionCompatBridge {
 			_ = removeWebSocket(for: key, cancel: true)
 		}
 		webSocketSession?.invalidateAndCancel(); webSocketSession = nil
-		fetchSession?.invalidateAndCancel(); fetchSession = nil
+		fetchSession.cancelAll()
 	}
 
 	// MARK: - Service Worker WebSocket Proxy
@@ -136,9 +120,6 @@ extension ExtensionCompatBridge {
 				request.setValue(value, forHTTPHeaderField: name)
 			}
 		}
-		if request.value(forHTTPHeaderField: "User-Agent") == nil {
-			request.setValue(Self.defaultBrowserUserAgent, forHTTPHeaderField: "User-Agent")
-		}
 		if request.value(forHTTPHeaderField: "Origin") == nil, method != "GET", method != "HEAD", let baseURL = registrations[extensionID]?.baseURL {
 			request.setValue(baseURL.originKey, forHTTPHeaderField: "Origin")
 		}
@@ -147,106 +128,34 @@ extension ExtensionCompatBridge {
 		}
 
 		let cookieStore = dataStore.httpCookieStore
-		Self.applyCookies(await cookieStore.allCookies(), for: url, to: &request)
-
-		let delegate = FetchRedirectDelegate { [weak self] delegate, response, nextRequest in
-			if let respURL = response.url {
-				await Self.persistResponseCookies(from: response, for: respURL, into: cookieStore)
+		struct OpaqueRedirect: Error {}
+		let response: BrowserFetchSession.Response
+		do {
+			response = try await fetchSession.fetch(request, cookies: cookieStore) { [weak self] response, nextRequest in
+				if let url = response.url {
+					await Self.persistResponseCookies(from: response, for: url, into: cookieStore)
+				}
+				switch redirectMode {
+					case "error": throw CompatBridgeError("Redirect blocked by fetch redirect='error'.")
+					case "manual": throw OpaqueRedirect()
+					default:
+						guard let target = nextRequest.url, target.isHTTPOrHTTPS else { return false }
+						return self?.hasHostAccess(for: extensionID, url: target) == true
+				}
 			}
-			switch redirectMode {
-				case "manual": delegate.state.withLock { $0.outcome = .blockedOpaque }; return nil
-				case "error": delegate.state.withLock { $0.outcome = .error }; return nil
-				default:
-					guard let targetURL = nextRequest.url, targetURL.isHTTPOrHTTPS,
-					      await MainActor.run(body: { self?.hasHostAccess(for: extensionID, url: targetURL) == true }) else { return nil }
-					delegate.state.withLock { $0.redirected = true }
-					return await Self.redirectRequest(from: response, to: nextRequest, cookieStore: cookieStore)
-			}
-		}
-
-		let session = fetchSession ?? {
-			let s = Self.makeCookielessFetchSession()
-			fetchSession = s
-			return s
-		}()
-
-		let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
-		var completed = false
-		defer {
-			if !completed {
-				bytes.task.cancel()
-			}
-		}
-		let snapshot = delegate.state.withLock { $0 }
-		if snapshot.outcome == .error {
-			throw CompatBridgeError("Redirect blocked by fetch redirect='error'.")
-		}
-		guard let http = response as? HTTPURLResponse else { throw CompatBridgeError("Non-HTTP response.") }
-		if snapshot.outcome == .blockedOpaque, (300...399).contains(http.statusCode) {
+		} catch is OpaqueRedirect {
 			return ["opaqueRedirect": true, "url": url.absoluteString]
 		}
-		if http.expectedContentLength > Int64(Self.maxFetchResponseBytes) {
-			throw CompatBridgeError("Response exceeded maximum size.")
-		}
-		var data = Data()
-		if http.expectedContentLength > 0 {
-			data.reserveCapacity(Int(http.expectedContentLength))
-		}
-		for try await byte in bytes {
-			if data.count >= Self.maxFetchResponseBytes {
-				throw CompatBridgeError("Response exceeded maximum size.")
-			}
-			data.append(byte)
-		}
-		completed = true
+		let http = response.http
+		let data = response.data
 		let finalURL = http.url ?? url
 		await Self.persistResponseCookies(from: http, for: finalURL, into: cookieStore)
 		let headers = Self.stringHeaderPairs(from: http).filter { !Self.strippedResponseHeaders.contains($0.0.lowercased()) }.map { [$0.0, $0.1] }
 		return [
 			"status": http.statusCode, "statusText": HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
-			"url": finalURL.absoluteString, "redirected": snapshot.redirected,
+			"url": finalURL.absoluteString, "redirected": response.redirected,
 			"headers": headers, "bodyBase64": data.isEmpty ? "" : data.base64EncodedString(),
 		]
-	}
-
-	nonisolated static func cookiesMatching(_ url: URL, from all: [HTTPCookie], now: Date = Date()) -> [HTTPCookie] {
-		guard let host = url.normalizedHost else { return [] }
-		let (isHTTPS, path) = (url.isHTTPS, url.path.isEmpty ? "/" : url.path)
-		return all.filter { cookie in
-			if let expires = cookie.expiresDate, expires <= now {
-				return false
-			}
-			if cookie.isSecure, !isHTTPS {
-				return false
-			}
-			let domain = cookie.domain.lowercased()
-			if domain.hasPrefix(".") {
-				let bare = String(domain.dropFirst())
-				guard host == bare || host.hasSuffix("." + bare) else { return false }
-			} else if host != domain {
-				return false
-			}
-			let cp = cookie.path.isEmpty ? "/" : cookie.path
-			return path == cp || (cp.hasSuffix("/") ? path.hasPrefix(cp) : path.hasPrefix(cp + "/"))
-		}.sorted { $0.path.count > $1.path.count }
-	}
-
-	static func redirectRequest(from response: HTTPURLResponse, to nextRequest: URLRequest, cookieStore: WKHTTPCookieStore) async -> URLRequest? {
-		guard let targetURL = nextRequest.url, targetURL.isHTTPOrHTTPS else { return nil }
-		var updated = nextRequest
-		updated.setValue(nil, forHTTPHeaderField: "Cookie")
-		if response.url?.normalizedHost != targetURL.normalizedHost {
-			updated.setValue(nil, forHTTPHeaderField: "Authorization")
-		}
-		applyCookies(await cookieStore.allCookies(), for: targetURL, to: &updated)
-		return updated
-	}
-
-	nonisolated static func applyCookies(_ all: [HTTPCookie], for url: URL, to request: inout URLRequest) {
-		let matched = cookiesMatching(url, from: all)
-		if !matched.isEmpty, let header = HTTPCookie.requestHeaderFields(with: matched)["Cookie"], !header.isEmpty {
-			request.setValue(header, forHTTPHeaderField: "Cookie")
-		}
 	}
 
 	private nonisolated static func stringHeaderPairs(from response: HTTPURLResponse) -> [(String, String)] {
@@ -257,22 +166,7 @@ extension ExtensionCompatBridge {
 		let pairs = stringHeaderPairs(from: response)
 		guard pairs.contains(where: { let k = $0.0.lowercased(); return k == "set-cookie" || k == "set-cookie2" }) else { return }
 		let headers = Dictionary(pairs, uniquingKeysWith: { _, new in new })
-		for cookie in HTTPCookie.cookies(withResponseHeaderFields: headers, for: url) {
-			await store.setCookie(cookie)
-		}
-	}
-}
-
-final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-	enum Outcome: Sendable { case none, blockedOpaque, error }
-	let state = Mutex((redirected: false, outcome: Outcome.none))
-	let onRedirect: @Sendable (FetchRedirectDelegate, HTTPURLResponse, URLRequest) async -> URLRequest?
-	init(onRedirect: @escaping @Sendable (FetchRedirectDelegate, HTTPURLResponse, URLRequest) async -> URLRequest?) {
-		self.onRedirect = onRedirect
-	}
-
-	func urlSession(_: URLSession, task _: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? {
-		await onRedirect(self, response, request)
+		await store.setCookies(HTTPCookie.cookies(withResponseHeaderFields: headers, for: url))
 	}
 }
 

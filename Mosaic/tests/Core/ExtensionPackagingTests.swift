@@ -377,14 +377,14 @@ extension CoreSuite {
 				cookie(name: "expired", domain: ".steampowered.com", expires: past),
 			]
 
-			let httpsNames = try ExtensionCompatBridge.cookiesMatching(#require(URL(string: "https://store.steampowered.com/app/123/details")), from: all, now: now).map(\.name)
+			let httpsNames = try BrowserFetchSession.cookiesMatching(#require(URL(string: "https://store.steampowered.com/app/123/details")), from: all, now: now).map(\.name)
 			#expect(httpsNames.prefix(2) == ["deep_path", "app_path"])
 			expectNoDifference(Set(httpsNames), ["deep_path", "app_path", "root_domain", "secure_only"])
 
-			let httpNames = try Set(ExtensionCompatBridge.cookiesMatching(#require(URL(string: "http://store.steampowered.com/app")), from: all, now: now).map(\.name))
+			let httpNames = try Set(BrowserFetchSession.cookiesMatching(#require(URL(string: "http://store.steampowered.com/app")), from: all, now: now).map(\.name))
 			expectNoDifference(httpNames, ["app_path", "root_domain"])
 
-			let appleNames = try Set(ExtensionCompatBridge.cookiesMatching(#require(URL(string: "https://store.steampowered.com/apple")), from: all, now: now).map(\.name))
+			let appleNames = try Set(BrowserFetchSession.cookiesMatching(#require(URL(string: "https://store.steampowered.com/apple")), from: all, now: now).map(\.name))
 			expectNoDifference(appleNames, ["root_domain", "secure_only"])
 		}
 
