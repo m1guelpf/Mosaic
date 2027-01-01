@@ -10,6 +10,42 @@ extension LiveSuite {
 	@Suite("Tab Pool, Lifecycle, Adoption & Background Loading")
 	@MainActor
 	struct TabLifecycleEngineTests {
+		@Test(arguments: [false, true])
+		func `Tab presentation waits for resume and measures only the latest switch`(reselect: Bool) async throws {
+			try await withMainWindow(store: .makePrivate()) { controller, pool, _ in
+				let blank = URL(string: "about:blank")!
+				let (tab, session) = try #require(controller.openTab(url: blank, select: false))
+				await session.waitUntilReady()
+				try #require(await pool.suspendTab(tab.id))
+
+				var presentations: [String] = []
+				controller.performanceMonitor = PerformanceMonitor(enabled: true, logSink: { line in
+					if line.hasPrefix("perf.tab.switch_present ") { presentations.append(line) }
+				})
+				session.activationTask = Task {
+					defer { session.activationTask = nil }
+					try? await Task.sleep(for: .milliseconds(80))
+					#expect(presentations.isEmpty)
+					await session.resumeOrReload()
+				}
+
+				controller.focusTabForDialog(tab.id)
+				if reselect {
+					_ = try #require(controller.openTab(url: blank))
+					controller.focusTabForDialog(tab.id)
+				}
+				#expect(session.webView.window != nil)
+				#expect(session.webView.isSuspendedPage)
+
+				try #require(await eventually { !presentations.isEmpty })
+				#expect(session.webView.isInteractivePage)
+				try #require(presentations.count == 1)
+				#expect(presentations[0].contains(reselect ? "state=warm" : "state=suspended"))
+				let ms = try #require(presentations[0].split(separator: " ").first { $0.hasPrefix("ms=") })
+				#expect(try #require(Double(ms.dropFirst(3))) >= 80)
+			}
+		}
+
 		@Test func `Lazy tab pool keeps single live WebView, hibernates to disk, and enforces warning/critical pressure`() async throws {
 			try await withTempDirectory("mosaic-tab-state") { tempDir in
 				let persistence = TabStatePersistence(directoryURL: tempDir)

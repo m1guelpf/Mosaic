@@ -120,6 +120,8 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	private var previewItemURL: URL?
 	private var previewSourceScreenRect: NSRect = .zero
 	private var displayedTabID: UUID?
+	private var tabSwitchGeneration = 0
+	var performanceMonitor = PerformanceMonitor.shared
 	private var appliedThemePalette: SpacePalette?
 	private var lastAnimatedDownloadID: Int?
 	private var autoPiPTabID: UUID?
@@ -260,6 +262,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 	func stop() {
 		isStarted = false
+		tabSwitchGeneration &+= 1
 		observationTokens.forEach { $0.cancel() }
 		observationTokens.removeAll()
 		loadingIndicator.retarget(nil)
@@ -650,6 +653,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 			}
 		}
 		displayedTabID = tabID
+		tabSwitchGeneration &+= 1
 
 		guard let tabID, let tab = store.tabs[id: tabID] else {
 			syncViewportBackgroundColor()
@@ -661,9 +665,11 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		}
 		let switchState = store.runtimeState(for: tabID).sleepState
 		let isColdSwitch = switchState != .active && switchState != .warm
-		let switchStart: SuspendingClock.Instant? = PerformanceMonitor.shared.isEnabled ? .now : nil
-		let webView = PerformanceMonitor.shared.traceMain("tab.switch", minMs: 12, always: isColdSwitch, tally: true) {
-			let webView = ensureTabSession(for: tab).webView
+		let monitor = performanceMonitor
+		let switchStart: SuspendingClock.Instant? = monitor.isEnabled ? .now : nil
+		let session = monitor.traceMain("tab.switch", minMs: 12, always: isColdSwitch, tally: true) {
+			let session = ensureTabSession(for: tab)
+			let webView = session.webView
 			if webView.isInFullscreenSession {
 				if let placeholder = webView.fullScreenPlaceholderView, placeholder.superview !== webHost {
 					webHost.mountAutoresizing(placeholder)
@@ -682,24 +688,51 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 			peeksByTab[tabID]?.setParked(false)
 			syncActiveToolbarAndLoading()
 			focusActiveWebViewIfIdle()
-			return webView
-		} fields: { webView in
+			return session
+		} fields: { session in
 			[
 				"state": switchState.rawValue,
-				"host": Perf.host(webView.displayedURL ?? URL(string: tab.url), private: isPrivate),
+				"host": Perf.host(session.webView.displayedURL ?? URL(string: tab.url), private: isPrivate),
 				"live_tabs": pool.liveTabCount,
 			]
 		}
-		if let switchStart, !webView.isClosedPage {
-			let targetURL = webView.displayedURL ?? URL(string: tab.url)
-			webView.doAfterNextPresentationUpdate { [weak self] in
-				guard let self, self.displayedTabID == tabID else { return }
-				let presentMs = PerformanceMonitor.ms(since: switchStart)
-				PerformanceMonitor.shared.tally("tab_present", ms: presentMs, slow: presentMs >= 60)
+		if let switchStart {
+			trackTabPresentation(
+				for: session, targetURL: session.webView.displayedURL ?? URL(string: tab.url),
+				switchState: switchState, isColdSwitch: isColdSwitch, start: switchStart
+			)
+		}
+	}
+
+	private func trackTabPresentation(
+		for session: WebTabSession, targetURL: URL?, switchState: TabSleepState, isColdSwitch: Bool, start: SuspendingClock.Instant
+	) {
+		let generation = tabSwitchGeneration
+		let monitor = performanceMonitor
+		let webView = session.webView
+		let activation = session.activationTask
+		let isCurrent = { [weak self, weak webView] () -> Bool in
+			guard let self, self.tabSwitchGeneration == generation,
+			      let webView, self.activeWebView === webView,
+			      monitor.isEnabled, webView.isInteractivePage else { return false }
+			return true
+		}
+
+		Task.immediate { [weak webView, isPrivate] in
+			// The pool marks the tab active before WebKit resumes the page.
+			if let activation {
+				await activation.value
+				guard !activation.isCancelled else { return }
+			}
+			guard let webView, isCurrent() else { return }
+			webView.doAfterNextPresentationUpdate {
+				guard isCurrent() else { return }
+				let presentMs = PerformanceMonitor.ms(since: start)
+				monitor.tally("tab_present", ms: presentMs, slow: presentMs >= 60)
 				guard isColdSwitch || presentMs >= 60 else { return }
-				PerformanceMonitor.shared.log("tab.switch_present", ms: presentMs) { [
+				monitor.log("tab.switch_present", ms: presentMs) { [
 					"state": switchState.rawValue,
-					"host": Perf.host(targetURL, private: self.isPrivate),
+					"host": Perf.host(targetURL, private: isPrivate),
 				] }
 			}
 		}
