@@ -1,4 +1,5 @@
 import os
+import AppKit
 import Darwin
 import Sharing
 import Foundation
@@ -189,15 +190,14 @@ final class PerformanceMonitor {
 
 	private struct MainTurn {
 		let start: SuspendingClock.Instant
-		var topSpanName: String?
-		var topSpanMs: Double = 0
+		var topSpan: (name: StaticString, ms: Double)?
 		var spanCount = 0
+		var sheet: String?
 
 		mutating func record(_ span: StaticString, ms: Double) {
 			spanCount += 1
-			if ms >= topSpanMs {
-				topSpanMs = ms
-				topSpanName = String(describing: span)
+			if ms >= (topSpan?.ms ?? 0) {
+				topSpan = (span, ms)
 			}
 		}
 	}
@@ -214,6 +214,7 @@ final class PerformanceMonitor {
 	private var settingObservation: ObserveToken?
 	private var appSnapshotProvider: (@MainActor () -> PerformanceAppSnapshot)?
 	private var runLoopObserver: CFRunLoopObserver?
+	private var sheetObservers: [NotificationCenter.ObservationToken] = []
 	private var sampleTask: Task<Void, Never>?
 	private var activeTurn: MainTurn?
 	private var stallsLoggedThisInterval = 0
@@ -240,6 +241,10 @@ final class PerformanceMonitor {
 		self.logSink = logSink
 	}
 
+	isolated deinit {
+		stop()
+	}
+
 	func start(appSnapshot: @escaping @MainActor () -> PerformanceAppSnapshot) {
 		appSnapshotProvider = appSnapshot
 		@SharedReader(.performanceLogging) var setting
@@ -261,6 +266,13 @@ final class PerformanceMonitor {
 		let previous = isEnabled
 		isEnabled = enabled
 		if enabled {
+			if sheetObservers.isEmpty {
+				let center = NotificationCenter.default
+				sheetObservers = [
+					center.addObserver(of: NSWindow.self, for: .willBeginSheet) { [weak self] _ in self?.activeTurn?.sheet = "begin" },
+					center.addObserver(of: NSWindow.self, for: .didEndSheet) { [weak self] _ in self?.activeTurn?.sheet = "end" },
+				]
+			}
 			if startBackgroundMonitoring {
 				startMonitoring()
 			}
@@ -292,6 +304,8 @@ final class PerformanceMonitor {
 			CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
 			runLoopObserver = nil
 		}
+		sheetObservers.forEach(NotificationCenter.default.removeObserver)
+		sheetObservers.removeAll()
 		sampleTask?.cancel()
 		sampleTask = nil
 		activeTurn = nil
@@ -404,15 +418,14 @@ final class PerformanceMonitor {
 	// MARK: - Main-Thread Stall Observer & Periodic Sampling
 
 	private func startMonitoring() {
-		if runLoopObserver == nil {
-			let mask: CFRunLoopActivity = [.beforeTimers, .beforeSources, .beforeWaiting, .afterWaiting, .exit]
-			if let observer = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, mask.rawValue, true, 0, { [weak self] _, activity in
-				MainActor.assumeIsolated { self?.handleRunLoopActivity(activity, now: .now) }
-			}) {
-				CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
-				runLoopObserver = observer
-			}
+		let mask: CFRunLoopActivity = [.beforeTimers, .beforeSources, .beforeWaiting, .afterWaiting, .exit]
+		if runLoopObserver == nil, let observer = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, mask.rawValue, true, 0, { [weak self] _, activity in
+			MainActor.assumeIsolated { self?.handleRunLoopActivity(activity, now: .now) }
+		}) {
+			CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+			runLoopObserver = observer
 		}
+
 		guard sampleTask == nil else { return }
 		seedResourceBaseline(now: .now)
 		let interval = sampleInterval
@@ -426,26 +439,21 @@ final class PerformanceMonitor {
 	}
 
 	func handleRunLoopActivity(_ activity: CFRunLoopActivity, now: SuspendingClock.Instant) {
-		guard isEnabled else { activeTurn = nil; return }
+		guard isEnabled else { return }
 		if activity.contains(.beforeWaiting) || activity.contains(.exit) {
-			guard let turn = activeTurn else { return }
-			activeTurn = nil
-			recordMainTurnCompleted(
-				durationMs: Self.ms(since: turn.start, now: now),
-				topSpan: turn.topSpanName,
-				topSpanMs: turn.topSpanMs,
-				spanCount: turn.spanCount
-			)
+			finishMainTurn(at: now)
 		} else if activeTurn == nil, activity.contains(.afterWaiting) || activity.contains(.beforeTimers) || activity.contains(.beforeSources) {
 			activeTurn = MainTurn(start: now)
 		}
 	}
 
-	func recordMainTurnCompleted(durationMs: Double, topSpan: String?, topSpanMs: Double, spanCount: Int) {
-		guard isEnabled, let severity = Self.stallSeverity(durationMs: durationMs) else { return }
-		let suppressed = stallsLoggedThisInterval >= Self.maxLoggedStallsPerInterval
+	private func finishMainTurn(at now: SuspendingClock.Instant) {
+		guard let turn = activeTurn else { return }
+		activeTurn = nil
+		let durationMs = Self.ms(since: turn.start, now: now)
+		guard let severity = Self.stallSeverity(durationMs: durationMs) else { return }
 		tally("stall", ms: durationMs)
-		if suppressed {
+		guard stallsLoggedThisInterval < Self.maxLoggedStallsPerInterval else {
 			count("stalls_suppressed")
 			return
 		}
@@ -453,9 +461,10 @@ final class PerformanceMonitor {
 		let app = appSnapshotProvider?()
 		emit("stall", ms: durationMs, fields: [
 			("severity", severity),
-			("top_span", topSpan ?? "none"),
-			("top_span_ms", topSpan != nil ? topSpanMs : nil as Double?),
-			("spans", spanCount),
+			("top_span", turn.topSpan?.name.description ?? "none"),
+			("top_span_ms", turn.topSpan?.ms),
+			("spans", turn.spanCount),
+			("sheet", turn.sheet),
 			("active_host", app?.activeHost),
 			("live_tabs", app?.liveTabs),
 		])

@@ -1,3 +1,4 @@
+import AppKit
 import Sharing
 import Testing
 import CustomDump
@@ -25,7 +26,7 @@ extension CoreSuite {
 			var span = monitor.begin("test.span")
 			span.finish { evaluatedFields = true; return ["k": "v"] }
 			monitor.log("test.direct") { evaluatedFields = true; return ["k": "v"] }
-			monitor.recordMainTurnCompleted(durationMs: 500, topSpan: "db.write", topSpanMs: 420, spanCount: 1)
+			monitor.simulateStall()
 			monitor.count("sidebar_full")
 			monitor.tally("db_write", ms: 45, slow: true)
 			monitor.emitPeriodicSample()
@@ -137,13 +138,32 @@ extension CoreSuite {
 			// Burst cap suppresses excessive individual stall lines and reports count in periodic sample.
 			lines.removeAll()
 			for _ in 0..<(PerformanceMonitor.maxLoggedStallsPerInterval + 5) {
-				monitor.recordMainTurnCompleted(durationMs: 150, topSpan: nil, topSpanMs: 0, spanCount: 0)
+				monitor.simulateStall()
 			}
 			#expect(lines.count == PerformanceMonitor.maxLoggedStallsPerInterval - 1 && webProcessCalls == 0)
 			lines.removeAll()
 			monitor.emitPeriodicSample()
 			let sample = lines.first ?? ""
 			#expect(sample.hasPrefix("perf.sample ") && sample.contains("stalls_suppressed=6") && sample.contains("stall_ops=36") && webProcessCalls == 1)
+		}
+
+		@Test @MainActor func `A stall includes only the sheet transition from its own turn`() throws {
+			let center = NotificationCenter.default
+			let window = NSWindow()
+			var lines: [String] = []
+			let monitor = PerformanceMonitor(webProcesses: { [] }, logSink: { lines.append($0) })
+			monitor.setEnabled(true, startBackgroundMonitoring: false)
+			defer { monitor.stop() }
+			lines.removeAll()
+
+			monitor.simulateStall { center.post(name: NSWindow.willBeginSheetNotification, object: window) }
+			monitor.simulateStall { center.post(name: NSWindow.didEndSheetNotification, object: window) }
+			monitor.simulateStall()
+
+			try #require(lines.count == 3)
+			#expect(lines[0].contains("sheet=begin"))
+			#expect(lines[1].contains("sheet=end"))
+			#expect(!lines[2].contains("sheet="))
 		}
 
 		@Test @MainActor func `Periodic sample aggregates resource deltas, ranks processes, and drains OpStats`() throws {
@@ -274,5 +294,14 @@ extension CoreSuite {
 			let failed = try #require(lines.first)
 			#expect(failed.hasPrefix("perf.nav.fail ms=") && failed.contains("surface=lite host=other.org provisional=true domain=\(NSURLErrorDomain) code=-1009"))
 		}
+	}
+}
+
+private extension PerformanceMonitor {
+	func simulateStall(_ body: () -> Void = {}) {
+		let start = SuspendingClock.now
+		handleRunLoopActivity(.afterWaiting, now: start)
+		body()
+		handleRunLoopActivity(.beforeWaiting, now: start + .milliseconds(300))
 	}
 }
