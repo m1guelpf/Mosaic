@@ -249,10 +249,10 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 	}
 
 	@discardableResult
-	func dismiss() -> Bool {
+	func dismiss(animated: Bool = true) -> Bool {
 		let dismissed = controller?.dismiss() == true
 		guard dismissed || isVisible else { return false }
-		sync(animated: true)
+		sync(animated: animated)
 		return true
 	}
 
@@ -264,14 +264,14 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 		}
 		statusLabel.isHidden = !(controller?.showsNoMatch ?? false)
 		updateCaseButtonStyle()
-		if isVisible != visible || !animated {
-			isVisible = visible
-			animateSlideFade(visible: visible, offsetY: (8, 6), animated: animated, session: visibilityAnimation, keyPrefix: "findBar")
-		}
 		if !visible, let firstResponder = window?.firstResponder as? NSView, firstResponder.isDescendant(of: self) {
 			if !canFind || window?.focus(controller?.webView) != true {
 				window?.makeFirstResponder(nil)
 			}
+		}
+		if isVisible != visible || !animated {
+			isVisible = visible
+			animateSlideFade(visible: visible, offsetY: (8, 6), animated: animated, session: visibilityAnimation, keyPrefix: "findBar")
 		}
 	}
 

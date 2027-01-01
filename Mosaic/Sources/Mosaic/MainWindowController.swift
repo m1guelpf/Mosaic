@@ -706,7 +706,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	}
 
 	private func focusActiveWebViewIfIdle() {
-		guard let window, !(window.firstResponder is NSView),
+		guard let window, !(window.firstResponder is any NSTextInputClient),
 		      !isCommandPaletteVisible, window.attachedSheet == nil,
 		      previewItemURL == nil, !sidebarController.isCreatingSpace,
 		      !activePageOverlay.isShowingError else { return }

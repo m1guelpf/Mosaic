@@ -628,6 +628,15 @@ extension LiveSuite {
 				page.outlineView.selectRowIndexes(IndexSet(integer: rowA), byExtendingSelection: false)
 				#expect(await eventually { isFirstResponderInside(webViewA) })
 
+				// Non-editing sidebar controls (e.g. an icon button focused by AppKit's key-view loop) don't block tab focus restoration.
+				let sidebarButton = try #require(controller.sidebarController.view.recursiveSubviews.compactMap { $0 as? HoverIconButton }.first { !$0.isHidden && $0.isEnabled })
+				#expect(window.focus(sidebarButton))
+				#expect(window.firstResponder === sidebarButton)
+				store.selectTab(tabB.id)
+				#expect(await eventually { webViewB.superview === controller.webHost && isFirstResponderInside(webViewB) })
+				store.selectTab(tabA.id)
+				#expect(await eventually { webViewA.superview === controller.webHost && isFirstResponderInside(webViewA) })
+
 				// Switching away from a tab with an open Find bar hides it and focuses the new tab's web view;
 				// switching back restores the Find bar while keeping focus on the web view.
 				let findBar = controller.pageOverlay.findBar
@@ -640,6 +649,15 @@ extension LiveSuite {
 				#expect(await eventually { webViewA.superview === controller.webHost })
 				#expect(findBar.isVisible && isFirstResponderInside(webViewA))
 				findBar.dismiss()
+				#expect(!findBar.isVisible && isFirstResponderInside(webViewA))
+
+				// Dismissing a focused Find bar synchronously (as under Reduce Motion) still restores focus to the web view,
+				// while transient sidebar dismissal preserves Find bar focus.
+				controller.handlePageAction(.findInPage, sender: nil)
+				#expect(findBar.isVisible && isFirstResponderInside(findBar))
+				controller.transientSidebarUIDidDismiss()
+				#expect(isFirstResponderInside(findBar))
+				findBar.dismiss(animated: false)
 				#expect(!findBar.isVisible && isFirstResponderInside(webViewA))
 
 				// Command palette keeps keyboard focus across background tab switches.
