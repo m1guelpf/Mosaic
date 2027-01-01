@@ -56,6 +56,10 @@ extension SharedKey where Self == AppStorageKey<Bool>.Default {
 	static var mcpEnabled: Self {
 		Self[.appStorage("mcpEnabled"), default: false]
 	}
+
+	static var performanceLogging: Self {
+		Self[.appStorage("performanceLogging"), default: false]
+	}
 }
 
 extension SharedKey where Self == AppStorageKey<Double>.Default {

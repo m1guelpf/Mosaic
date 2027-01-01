@@ -663,7 +663,7 @@ final class NavigationSwipeOverlayView: NSView {
 	}
 
 	private func buildEntries(for webView: MosaicWebView, direction: NavigationSwipeTracker.Direction) -> [Entry] {
-		let isPersistent = webView.configuration.websiteDataStore.isPersistent
+		let isPersistent = !webView.isPrivateDataStore
 		var entries = webView.backForwardEntries(back: direction == .back, limit: Self.maxHistoryItems).map { entry in
 			Entry(
 				title: entry.title,

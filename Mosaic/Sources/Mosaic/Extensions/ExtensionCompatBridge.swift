@@ -285,11 +285,19 @@ final class ExtensionCompatBridge {
 			guard let self else { return }
 			var reply: [String: Any] = ["replyTo": reqID]
 			var afterReply: (@MainActor () -> Void)?
-			do {
-				if let value = try await handleRPC(method: method, params: params, extensionID: extensionID, afterReply: &afterReply) {
-					reply["result"] = value
+			await PerformanceMonitor.shared.measure("ext.rpc", minMs: 30, tally: true) {
+				do {
+					if let value = try await handleRPC(method: method, params: params, extensionID: extensionID, afterReply: &afterReply) {
+						reply["result"] = value
+					}
+					return true
+				} catch {
+					reply["error"] = error.localizedDescription
+					return false
 				}
-			} catch { reply["error"] = error.localizedDescription }
+			} fields: { ok in
+				["method": method, "ok": ok]
+			}
 			if let port, !port.isDisconnected {
 				try? await port.sendMessage(reply)
 			}

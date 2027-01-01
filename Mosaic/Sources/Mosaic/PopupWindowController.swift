@@ -35,13 +35,13 @@ class AuxiliaryBrowserWindowController: BrowserWindowController {
 	init(
 		profileID: UUID, isPrivate: Bool = false, initialHost: String?,
 		store: BrowserStore?, window: NSWindow, webView: MosaicWebView,
-		runtime: MosaicEngineRuntime
+		runtime: MosaicEngineRuntime, surface: WebSurface
 	) {
 		self.profileID = profileID
 		self.webView = webView
 		webDelegate = MosaicWebViewDelegate(
 			webView: webView, profileID: profileID, isPrivate: isPrivate, ownerTabID: tabID,
-			store: store, runtime: runtime, initialHost: initialHost
+			store: store, runtime: runtime, initialHost: initialHost, surface: surface
 		)
 		super.init(window: window)
 		if isPrivate {
@@ -123,7 +123,7 @@ final class PopupWindowController: AuxiliaryBrowserWindowController {
 		super.init(
 			profileID: profileID, isPrivate: isPrivate, initialHost: initialURL.normalizedHost,
 			store: store, window: window, webView: MosaicWebView(configuration: configuration),
-			runtime: runtime
+			runtime: runtime, surface: .popup
 		)
 		buildUI(palette: palette)
 		updateHostLabel(for: initialURL)

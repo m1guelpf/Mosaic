@@ -73,7 +73,7 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 		targetSpaceID = initialSpace?.id
 		super.init(
 			profileID: profileID, initialHost: initialURL?.normalizedHost, store: store,
-			window: window, webView: webView, runtime: runtime
+			window: window, webView: webView, runtime: runtime, surface: .lite
 		)
 		webDelegate.openBlankInSameView = true
 		buildUI()

@@ -22,6 +22,10 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 	let backgroundView = SpaceTintBackgroundView()
 	let viewportView = ConcentricViewportView()
 	let pageOverlay = PageOverlayView()
+
+	static var currentKey: BrowserWindowController? {
+		(NSApp.keyWindow?.windowController ?? NSApp.keyWindow?.parent?.windowController) as? BrowserWindowController
+	}
 	private var _commandPalette: CommandPaletteController?
 	private(set) var toastView: ToastView?
 	private var trafficLightAppearance: NSAppearance?
@@ -53,6 +57,10 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
 	var activeTargetWebView: MosaicWebView? {
 		nil
+	}
+
+	var isPrivate: Bool {
+		activeTargetWebView?.isPrivateDataStore ?? false
 	}
 
 	var preconnectTargetWebView: MosaicWebView? {

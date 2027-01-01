@@ -1,4 +1,3 @@
-import os
 import AppKit
 import WebKit
 import Network
@@ -9,7 +8,6 @@ import UniformTypeIdentifiers
 @MainActor
 final class MosaicEngineRuntime {
 	private let processPool = MosaicProcessPool()
-	let signposter = OSSignposter(subsystem: "build.miguel.Mosaic", category: "WebEngine")
 	private(set) var contentRuleLists: [WKContentRuleList] = []
 	private(set) var contentRuleGeneration = 0
 	weak var extensionManager: ExtensionManager?
@@ -74,6 +72,32 @@ final class MosaicEngineRuntime {
 
 	func clearWebProcessCache() {
 		processPool.clearWebProcessCache()
+	}
+
+	static func currentWebProcesses() -> [PerformanceWebProcessSnapshot] {
+		summarizeWebProcesses(MosaicProcessPool.webContentProcessInfo())
+	}
+
+	static func summarizeWebProcesses(_ infos: [_WKWebContentProcessInfo]) -> [PerformanceWebProcessSnapshot] {
+		var seenPIDs: Set<pid_t> = []
+		return infos.compactMap { info in
+			guard info.pid > 0, seenPIDs.insert(info.pid).inserted else { return nil }
+			let views = info.webViews ?? []
+			var hosts: [String] = [], seen: Set<String> = [], hasPrivate = false
+			for view in views {
+				if view.isPrivateDataStore { hasPrivate = true; continue }
+				let host = PerformanceMonitor.safeHost(for: (view as? MosaicWebView)?.displayedURL ?? view.url, isPrivate: false)
+				if host != "none", seen.insert(host).inserted { hosts.append(host) }
+			}
+			let label: String = if hasPrivate {
+				"private"
+			} else if let first = hosts.first {
+				hosts.count > 1 ? "\(first)+\(hosts.count - 1)" : first
+			} else {
+				"idle"
+			}
+			return PerformanceWebProcessSnapshot(pid: info.pid, label: label, webViewCount: views.count, runningServiceWorkers: info.runningServiceWorkers)
+		}
 	}
 
 	func handleMemoryPressure(critical: Bool) {
@@ -212,20 +236,24 @@ final class MosaicEngineRuntime {
 		existingConfiguration: WKWebViewConfiguration? = nil
 	) -> MosaicWebView {
 		let extTarget = existingConfiguration == nil ? url.flatMap { extensionManager?.webViewConfiguration(for: $0, profileID: profileID) } : nil
-		let config = existingConfiguration ?? extTarget?.configuration ?? makeConfiguration(
-			profileID: profileID, isPrivate: isPrivate, extensionProfileID: extensionProfileID,
-			processDisplayName: processDisplayName
-		)
-		let webView = MosaicWebView(configuration: config)
-		if let extTarget {
-			webView.extensionBaseURL = extTarget.baseURL
-		} else if existingConfiguration == nil {
-			webView.appliedContentRuleState = (!contentRuleLists.isEmpty, contentRuleGeneration)
-			if !isPrivate, let host = url.flatMap(WebNotificationManager.eligibleHost(for:)) {
-				notificationManager?.syncPermission(for: host, profileID: profileID, on: webView)
+		return PerformanceMonitor.shared.traceMain("webview.create", minMs: 15) {
+			let config = existingConfiguration ?? extTarget?.configuration ?? makeConfiguration(
+				profileID: profileID, isPrivate: isPrivate, extensionProfileID: extensionProfileID,
+				processDisplayName: processDisplayName
+			)
+			let webView = MosaicWebView(configuration: config)
+			if let extTarget {
+				webView.extensionBaseURL = extTarget.baseURL
+			} else if existingConfiguration == nil {
+				webView.appliedContentRuleState = (!contentRuleLists.isEmpty, contentRuleGeneration)
+				if !isPrivate, let host = url.flatMap(WebNotificationManager.eligibleHost(for:)) {
+					notificationManager?.syncPermission(for: host, profileID: profileID, on: webView)
+				}
 			}
+			return webView
+		} fields: { _ in
+			["host": Perf.host(url, private: isPrivate), "extension": extTarget != nil]
 		}
-		return webView
 	}
 }
 
@@ -477,12 +505,16 @@ final class MosaicWebView: WKWebView {
 	}
 
 	func applyContentRuleLists(_ lists: [WKContentRuleList], enabled: Bool) {
-		let controller = configuration.userContentController
-		controller.removeAllContentRuleLists()
-		if enabled {
-			for list in lists {
-				controller.add(list)
+		PerformanceMonitor.shared.traceMain("adblock.apply", minMs: 10) {
+			let controller = configuration.userContentController
+			controller.removeAllContentRuleLists()
+			if enabled {
+				for list in lists {
+					controller.add(list)
+				}
 			}
+		} fields: { _ in
+			["host": Perf.host(url ?? pendingMainFrameURL, private: isPrivateDataStore), "enabled": enabled, "chunks": enabled ? lists.count : 0]
 		}
 	}
 
@@ -587,6 +619,10 @@ final class MosaicWebView: WKWebView {
 
 extension WKWebView {
 	private static var hasPrewarmedExtraction = false
+
+	var isPrivateDataStore: Bool {
+		!configuration.websiteDataStore.isPersistent
+	}
 
 	var isInteractivePage: Bool {
 		!isClosedPage && !isSuspendedPage

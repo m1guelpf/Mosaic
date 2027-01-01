@@ -11,14 +11,24 @@ extension DependencyValues {
 		configuration.foreignKeysEnabled = true
 		configuration.busyMode = .timeout(5)
 		configuration.prepareDatabase { [context] db in
-			#if DEBUG
-			if context == .live {
-				db.trace(options: .profile) {
-					if case let .profile(stmt, _) = $0, stmt.sql.hasPrefix("--") { return }
-					logger.debug("\($0.expandedDescription)")
-				}
-			}
+			guard context == .live else { return }
+			#if !DEBUG
+			guard UserDefaults.standard.bool(forKey: "performanceLogging") else { return }
 			#endif
+			let perfLogger = Logger(subsystem: PerformanceMonitor.subsystem, category: PerformanceMonitor.category)
+			db.trace(options: .profile) { event in
+				guard case let .profile(stmt, duration) = event, !stmt.sql.hasPrefix("--") else { return }
+				if duration >= 0.01, UserDefaults.standard.bool(forKey: "performanceLogging") {
+					let line = PerformanceMonitor.formatLine("db.sql_slow", ms: duration * 1000, fields: [
+						("main_thread", Thread.isMainThread),
+						("sql", stmt.sql),
+					])
+					perfLogger.notice("\(line, privacy: .public)")
+				}
+				#if DEBUG
+				logger.debug("\(event.expandedDescription)")
+				#endif
+			}
 		}
 
 		let database: any DatabaseWriter

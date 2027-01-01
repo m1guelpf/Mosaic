@@ -685,5 +685,33 @@ extension LiveSuite {
 				#expect(isFirstResponderInside(peekWebView))
 			}
 		}
+
+		@Test func `Navigation timing collection script extracts live metrics in isolated defaultClient world`() async throws {
+			let server = try await LoopbackHTTPServer.start { req in
+				if req.path == "/app.js" {
+					return LoopbackHTTPServer.response(contentType: "application/javascript", body: "window.__loaded = true;")
+				}
+				return LoopbackHTTPServer.response(
+					body: "<!doctype html><html><head><script src='/app.js'></script></head><body><p>Timing test</p></body></html>"
+				)
+			}
+			defer { server.stop() }
+
+			let runtime = MosaicEngineRuntime()
+			let webView = runtime.makeWebView(profileID: UUID(), isPrivate: true)
+			defer { webView.closeImmediately() }
+
+			webView.load(URLRequest(url: server.url("/")))
+			await webView.waitUntilSettled()
+
+			let raw = try await webView.evaluateJavaScript(PerformanceNavigationTiming.collectionScript, in: nil, contentWorld: .defaultClient)
+			let parsed = try #require(PerformanceNavigationTiming.parseFields(raw))
+			let line = PerformanceMonitor.formatLine("nav.timing", fields: parsed)
+			#expect(line.contains("ttfb_ms="))
+			#expect(line.contains("dom_interactive_ms="))
+			#expect(line.contains("type=navigate"))
+			#expect(line.contains("resources=") && !line.contains("resources=0"))
+			#expect(line.contains("decoded_kb="))
+		}
 	}
 }

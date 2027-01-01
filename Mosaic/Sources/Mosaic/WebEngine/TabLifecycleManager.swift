@@ -1,6 +1,5 @@
 import os
 import AppKit
-import Darwin
 import WebKitSPI
 import Foundation
 import Dependencies
@@ -42,11 +41,13 @@ final class TabLifecycleManager {
 		tasks = [
 			Task { [weak self] in
 				for await _ in NotificationCenter.default.messages(of: ProcessInfo.processInfo, for: .thermalStateDidChange) {
+					PerformanceMonitor.shared.log("thermal.change") { ["state": ProcessInfo.processInfo.thermalState.perfName] }
 					await self?.evaluateNow()
 				}
 			},
 			Task { [weak self] in
 				for await _ in NotificationCenter.default.messages(of: ProcessInfo.processInfo, for: .powerStateDidChange) {
+					PerformanceMonitor.shared.log("power.change") { ["low_power": ProcessInfo.processInfo.isLowPowerModeEnabled] }
 					await self?.evaluateNow()
 				}
 			},
@@ -72,13 +73,18 @@ final class TabLifecycleManager {
 	}
 
 	func handleMemoryPressure(_ level: MemoryPressureLevel) async {
-		let state = runtime.signposter.beginInterval("MemoryPressure")
-		defer { runtime.signposter.endInterval("MemoryPressure", state) }
-		pool.host?.mcpController?.clearSnapshotCache()
-		await evaluateNow(pressure: level)
-		// Avoid stalling an active fullscreen video's JS/compositor with global pool GC or SW termination.
-		if !isFullscreenActive {
-			runtime.handleMemoryPressure(critical: level == .critical)
+		let liveBefore = pool.liveTabCount
+		await PerformanceMonitor.shared.measure("lifecycle.pressure", signpost: true) {
+			pool.host?.mcpController?.clearSnapshotCache()
+			await evaluateNow(pressure: level)
+			let fullscreen = isFullscreenActive
+			// Avoid stalling an active fullscreen video's JS/compositor with global pool GC or SW termination.
+			if !fullscreen {
+				runtime.handleMemoryPressure(critical: level == .critical)
+			}
+			return fullscreen
+		} fields: { fullscreen in
+			["level": "\(level)", "fullscreen": fullscreen, "live_before": liveBefore, "live_after": pool.liveTabCount]
 		}
 	}
 
@@ -117,8 +123,8 @@ final class TabLifecycleManager {
 			return .empty
 		}
 
-		let interval = runtime.signposter.beginInterval("LifecycleSweep")
-		defer { runtime.signposter.endInterval("LifecycleSweep", interval) }
+		var span = PerformanceMonitor.shared.begin("lifecycle.sweep", signpost: true)
+		defer { span.end() }
 
 		var processes: [pid_t: (snap: _WKWebContentProcessInfo, footprint: UInt64)] = [:]
 		var totalFootprintBytes: UInt64 = 0
@@ -164,7 +170,7 @@ final class TabLifecycleManager {
 		)
 
 		let captureSnapshot = pressure != .critical
-		await runBatch(decision.toHibernate, signpost: "HibernateTab") { tabID in
+		await runBatch(decision.toHibernate) { tabID in
 			_ = await self.pool.hibernateTab(tabID, captureSnapshot: captureSnapshot, checkBeforeUnload: true)
 		}
 		// Under OS memory pressure, handleMemoryPressure owns process-cache clearing; on routine footprint
@@ -172,35 +178,46 @@ final class TabLifecycleManager {
 		if pressure == .normal, !decision.toHibernate.isEmpty, totalFootprintBytes >= budget.footprintLimitBytes, !isFullscreenActive {
 			runtime.clearWebProcessCache()
 		}
-		await runBatch(decision.toSuspend, signpost: "SuspendTab") { tabID in
+		await runBatch(decision.toSuspend) { tabID in
 			_ = await self.pool.suspendTab(tabID)
 		}
 
 		if !decision.toHibernate.isEmpty || !decision.toSuspend.isEmpty {
 			logger.info("Lifecycle sweep suspended=\(decision.toSuspend.count) hibernated=\(decision.toHibernate.count) live=\(self.pool.liveTabCount)")
 		}
+		span.finish(
+			minMs: 20,
+			always: !decision.toHibernate.isEmpty || !decision.toSuspend.isEmpty || pressure != .normal
+		) { [
+			"pressure": "\(pressure)",
+			"hibernated": decision.toHibernate.count,
+			"suspended": decision.toSuspend.count,
+			"live": pool.liveTabCount,
+			"cap": budget.liveTabCap,
+			"web_mem_mb": Perf.mb(totalFootprintBytes),
+			"limit_mb": Perf.mb(budget.footprintLimitBytes),
+		] }
 		return decision
 	}
 
 	func runAutoArchiveNow() async {
-		let span = runtime.signposter.beginInterval("AutoArchive")
-		defer { runtime.signposter.endInterval("AutoArchive", span) }
-
-		var exempt = downloadManager.activeDownloadTabIDs
-		for session in pool.liveSessions where hasActiveMedia(in: session) || session.isHibernationProtected {
-			exempt.insert(session.tabID)
-		}
-		if let store = pool.store {
-			for tab in store.expiredTodayTabs(exemptIDs: exempt) {
-				if pool.host?.hasOpenPeek(for: tab.id) == true {
-					exempt.insert(tab.id)
-				} else if let session = pool.session(for: tab.id), !(await session.probeBeforeUnloadForLifecycle()) {
-					exempt.insert(tab.id)
-				}
+		await PerformanceMonitor.shared.withSignpost("lifecycle.auto_archive") {
+			var exempt = downloadManager.activeDownloadTabIDs
+			for session in pool.liveSessions where hasActiveMedia(in: session) || session.isHibernationProtected {
+				exempt.insert(session.tabID)
 			}
-			_ = store.archiveExpiredTodayTabs(exemptIDs: exempt)
+			if let store = pool.store {
+				for tab in store.expiredTodayTabs(exemptIDs: exempt) {
+					if pool.host?.hasOpenPeek(for: tab.id) == true {
+						exempt.insert(tab.id)
+					} else if let session = pool.session(for: tab.id), !(await session.probeBeforeUnloadForLifecycle()) {
+						exempt.insert(tab.id)
+					}
+				}
+				_ = store.archiveExpiredTodayTabs(exemptIDs: exempt)
+			}
+			onAutoArchiveTick?()
 		}
-		onAutoArchiveTick?()
 	}
 
 	private func every(_ interval: Duration, immediately: Bool = false, _ work: @escaping @MainActor (TabLifecycleManager) async -> Void) -> Task<Void, Never> {
@@ -214,16 +231,11 @@ final class TabLifecycleManager {
 		}
 	}
 
-	private func runBatch(_ tabIDs: [UUID], signpost: StaticString, action: @escaping @MainActor (UUID) async -> Void) async {
+	private func runBatch(_ tabIDs: [UUID], action: @escaping @MainActor (UUID) async -> Void) async {
 		guard !tabIDs.isEmpty else { return }
-		let signposter = runtime.signposter
 		await withTaskGroup(of: Void.self) { group in
 			for tabID in tabIDs {
-				group.addTask {
-					let span = signposter.beginInterval(signpost)
-					await action(tabID)
-					signposter.endInterval(signpost, span)
-				}
+				group.addTask { await action(tabID) }
 			}
 		}
 	}
@@ -233,13 +245,6 @@ final class TabLifecycleManager {
 	}
 
 	static func physicalFootprintBytes(for pid: pid_t) -> UInt64 {
-		guard pid > 0 else { return 0 }
-		var usage = rusage_info_v4()
-		let status = withUnsafeMutablePointer(to: &usage) { pointer in
-			pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-				proc_pid_rusage(pid, RUSAGE_INFO_V4, rebound)
-			}
-		}
-		return status == 0 ? usage.ri_phys_footprint : 0
+		PerformanceProcessUsage.sample(pid: pid)?.physicalFootprintBytes ?? 0
 	}
 }

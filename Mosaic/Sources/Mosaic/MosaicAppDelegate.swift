@@ -25,6 +25,10 @@ final class AppSession {
 	private var isStarted = false
 	@SharedReader(.mcpEnabled) private var mcpEnabled
 
+	var allMainWindows: [MainWindowController] {
+		[mainWindowController] + privateWindows
+	}
+
 	var isImporting: Bool {
 		importTask != nil
 	}
@@ -70,17 +74,17 @@ final class AppSession {
 		adblockManager.onRuleListsChanged = { [weak self] lists, generation in
 			guard let self else { return }
 			self.runtime.updateContentRuleLists(lists, generation: generation)
-			([self.mainWindowController] + self.privateWindows).forEach { $0.syncContentRuleListsForAllWebViews() }
+			self.allMainWindows.forEach { $0.syncContentRuleListsForAllWebViews() }
 		}
 		runtime.onOpenInMosaicLite = { [weak mainWindowController] url in
 			mainWindowController?.openMosaicLite(url: url)
 		}
 		runtime.onOpenInIncognitoWindow = { [weak self] url in
-			let refFrame = (NSApp.keyWindow?.windowController as? MainWindowController)?.window?.frame
+			let refFrame = (BrowserWindowController.currentKey as? MainWindowController)?.window?.frame
 			self?.openPrivateWindow(url: url, referenceFrame: refFrame)
 		}
 		webNotificationManager.hostWindowProvider = { [weak mainWindowController] in
-			NSApp.keyWindow?.windowController is BrowserWindowController ? NSApp.keyWindow : mainWindowController?.window
+			BrowserWindowController.currentKey?.window ?? mainWindowController?.window
 		}
 		webNotificationManager.onFocusWebView = { [weak mainWindowController] target in
 			if mainWindowController?.focusWebView(target) == true {
@@ -213,6 +217,23 @@ final class AppSession {
 		}
 	}
 
+	func makePerformanceAppSnapshot(dnsProvider: String) -> PerformanceAppSnapshot {
+		let focusWin = BrowserWindowController.currentKey ?? mainWindowController
+		let windows = allMainWindows
+		let sessions = windows.flatMap(\.pool.liveSessions)
+		return PerformanceAppSnapshot(
+			activeHost: Perf.host(focusWin.activePageURL, private: focusWin.isPrivate),
+			totalTabs: windows.reduce(0) { $0 + $1.store.tabs.count },
+			activeTabs: sessions.count { $0.runtimeState.sleepState == .active },
+			warmTabs: sessions.count { $0.runtimeState.sleepState == .warm },
+			suspendedTabs: sessions.count { $0.runtimeState.sleepState == .suspended },
+			peekCount: windows.reduce(0) { $0 + $1.openPeekCount },
+			auxWindowCount: windows.reduce(0) { $0 + $1.auxiliaryWindows.count },
+			privateWindowCount: privateWindows.count,
+			dnsProvider: dnsProvider
+		)
+	}
+
 	func stop() {
 		isStarted = false
 		importTask?.cancel()
@@ -223,8 +244,7 @@ final class AppSession {
 		mcpController.stop()
 		adblockManager.stop()
 		extensionManager.stop()
-		mainWindowController.stop()
-		privateWindows.forEach { $0.stop() }
+		allMainWindows.forEach { $0.stop() }
 		privateWindows.removeAll()
 		DownloadManager.shared.clearPrivateDownloads()
 	}
@@ -232,8 +252,13 @@ final class AppSession {
 
 @MainActor
 public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+	private static var launchStart: SuspendingClock.Instant = .now
+	private static var dbBootstrapMs = 0.0
+
 	public static func main() {
+		launchStart = .now
 		prepareDependencies { try! $0.bootstrapDatabase() }
+		dbBootstrapMs = PerformanceMonitor.ms(since: launchStart)
 		let app = NSApplication.shared
 		let delegate = MosaicAppDelegate()
 		app.delegate = delegate
@@ -259,16 +284,12 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 	@SharedReader(.encryptedDNSProvider) private var encryptedDNSProvider
 	@SharedReader(.customDoHURL) private var customDoHURL
 
-	private var keyBrowserWindowController: BrowserWindowController? {
-		(NSApp.keyWindow?.windowController ?? NSApp.keyWindow?.parent?.windowController) as? BrowserWindowController
-	}
-
 	private var keyMainWindowController: MainWindowController? {
-		keyBrowserWindowController as? MainWindowController
+		BrowserWindowController.currentKey as? MainWindowController
 	}
 
 	private var activePersistentProfileID: UUID? {
-		keyBrowserWindowController?.persistentProfileID ?? session?.store.activeProfile?.id ?? session?.store.profiles.first?.id
+		BrowserWindowController.currentKey?.persistentProfileID ?? session?.store.activeProfile?.id ?? session?.store.profiles.first?.id
 	}
 
 	public func applicationDidFinishLaunching(_: Notification) {
@@ -276,6 +297,11 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 
 		let session = AppSession()
 		self.session = session
+
+		PerformanceMonitor.shared.start { [weak self, weak session] in
+			session?.makePerformanceAppSnapshot(dnsProvider: self?.encryptedDNSProvider.rawValue ?? "system") ?? PerformanceAppSnapshot()
+		}
+
 		session.start()
 
 		let menuController = MainMenuController { [weak self] in self?.makeMenuContext(for: $0) ?? MainMenuContext() }
@@ -285,6 +311,15 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 		let ceremony = session.updater.evaluateLaunchCeremony()
 		session.mainWindowController.present(launchCeremony: ceremony)
 		installGlobalHotKey(for: session.mainWindowController)
+
+		PerformanceMonitor.shared.log("launch.ready", ms: PerformanceMonitor.ms(since: Self.launchStart)) { [
+			"db_bootstrap_ms": Self.dbBootstrapMs,
+			"profiles": session.store.profiles.count,
+			"spaces": session.store.spaces.count,
+			"folders": session.store.folders.count,
+			"tabs": session.store.tabs.count,
+			"extensions": session.extensionManager.installed.count,
+		] }
 
 		pendingExternalURLs.forEach(openExternalURL)
 		pendingExternalURLs.removeAll()
@@ -389,9 +424,9 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 	}
 
 	private func liveDelegatesForTermination(in session: AppSession) -> [MosaicWebViewDelegate] {
-		let front = (keyBrowserWindowController as? AuxiliaryBrowserWindowController).map { [$0.webDelegate] }
+		let front = (BrowserWindowController.currentKey as? AuxiliaryBrowserWindowController).map { [$0.webDelegate] }
 			?? keyMainWindowController?.liveDelegatesForUnload() ?? []
-		return (front + session.mainWindowController.liveDelegatesForUnload() + session.privateWindows.flatMap { $0.liveDelegatesForUnload() })
+		return (front + session.allMainWindows.flatMap { $0.liveDelegatesForUnload() })
 			.filter { !$0.canSkipBeforeUnloadCheck }
 	}
 
@@ -429,6 +464,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 		let isRestartingForUpdate = session.updater.isRestartingForUpdate
 		guard !delegates.isEmpty || needsTabFlush || needsProcessShutdown || isRestartingForUpdate else {
 			stopSession(session)
+			PerformanceMonitor.shared.stop()
 			session.updater.installStagedUpdateOnQuitIfNeeded()
 			return .terminateNow
 		}
@@ -441,18 +477,24 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 				return
 			}
 			let teardown: @MainActor () async -> Void = { [weak self] in
-				self?.stopSession(session)
-				async let flushTabs: Void = {
-					if needsTabFlush {
-						await session.pool.flushAllStates()
-					}
-				}()
-				async let reapProcesses: Void = {
-					if needsProcessShutdown {
-						await session.extensionManager.nativeMessaging.shutdownAndWait(timeout: .milliseconds(400))
-					}
-				}()
-				_ = await (flushTabs, reapProcesses)
+				let liveCount = session.allMainWindows.reduce(0) { $0 + $1.pool.liveTabCount }
+				defer { PerformanceMonitor.shared.stop() }
+				await PerformanceMonitor.shared.measure("quit.teardown") {
+					self?.stopSession(session)
+					async let flushTabs: Void = {
+						if needsTabFlush {
+							await session.pool.flushAllStates()
+						}
+					}()
+					async let reapProcesses: Void = {
+						if needsProcessShutdown {
+							await session.extensionManager.nativeMessaging.shutdownAndWait(timeout: .milliseconds(400))
+						}
+					}()
+					_ = await (flushTabs, reapProcesses)
+				} fields: { _ in
+					["live_tabs": liveCount, "native_procs": needsProcessShutdown]
+				}
 			}
 			if isRestartingForUpdate {
 				await session.mainWindowController.performUpdateExit(alongside: teardown)
@@ -570,7 +612,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 		switch kind {
 			case .file, .view:
 				ctx.hasOpenTab = keyMainWindowController?.hasOpenTab ?? false
-				if let browserWin = keyBrowserWindowController {
+				if let browserWin = BrowserWindowController.currentKey {
 					ctx.hasOpenPage = browserWin.activeTargetWebView != nil
 					ctx.activePageURL = browserWin.activePageURL
 				}

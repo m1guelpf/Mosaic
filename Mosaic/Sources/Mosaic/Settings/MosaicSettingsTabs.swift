@@ -317,6 +317,7 @@ struct AdvancedSettingsTab: View {
 	@Shared(.autoPictureInPicture) private var autoPictureInPicture
 	@Shared(.encryptedDNSProvider) private var dnsProvider
 	@Shared(.customDoHURL) private var customDoHURL
+	@Shared(.performanceLogging) private var performanceLogging
 	@State private var dnsError: String?
 
 	var body: some View {
@@ -342,6 +343,14 @@ struct AdvancedSettingsTab: View {
 						Text(dnsError).font(.caption).foregroundStyle(.red)
 					}
 				}
+			}
+
+			Section {
+				Toggle("Enable performance diagnostics logging", isOn: Binding($performanceLogging))
+			} header: {
+				Text("Diagnostics")
+			} footer: {
+				Text("Records main-thread stalls, page load timings, tab switches, slow database queries, and periodic memory and CPU snapshots to the macOS system log under subsystem build.miguel.Mosaic (category Performance).")
 			}
 		}
 		.formStyle(.grouped)

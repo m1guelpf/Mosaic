@@ -460,6 +460,8 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 
 	func reloadOutline(for space: Space? = nil, animated: Bool = true) {
 		guard let space = resolveSpace(space) else { return }
+		var span = PerformanceMonitor.shared.beginMain("sidebar.reload")
+		defer { span.end() }
 		renderedActiveTabID = effectiveActiveTabID
 		let activeAncestors: Set<UUID> = effectiveActiveTabID.flatMap { store.tabs[id: $0] }
 			.flatMap { $0.spaceID == space.id && $0.kind == .pinned ? Set(store.folderAncestors(of: $0.folderID)) : nil } ?? []
@@ -470,11 +472,15 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 
 		let pending = pendingOutlineTransition
 		pendingOutlineTransition = nil
+		let isFullReload = oldStructure != structure
+		var didAnimate = false
+		if isFullReload { PerformanceMonitor.shared.count("sidebar_full") }
 
-		if oldStructure != structure {
+		if isFullReload {
 			lastOutlineStructure = structure
 			let canAnimate = animated && !isTransitioning && canAnimateMotion
 			let transition = canAnimate ? Self.detectTransition(from: oldStructure, to: structure, pending: pending) : nil
+			didAnimate = transition != nil
 			let oldRows = transition != nil ? captureOutlineRows() : []
 			outlineAnimation.finishPending()
 
@@ -508,6 +514,11 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			outlineView.deselectAll(nil)
 		}
 		syncBottomOverflow()
+		span.finish(minMs: 12, tally: true) { [
+			"kind": isFullReload ? "full" : "cells",
+			"rows": outlineView.numberOfRows,
+			"animated": didAnimate,
+		] }
 	}
 
 	private func syncExpansion(in nodes: [SidebarNode]) {

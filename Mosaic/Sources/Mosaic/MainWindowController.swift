@@ -27,7 +27,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		pool.runtime.extensionManager
 	}
 
-	var isPrivate: Bool {
+	override var isPrivate: Bool {
 		store.isPrivate
 	}
 
@@ -58,6 +58,10 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 	func hasOpenPeek(for tabID: UUID) -> Bool {
 		peeksByTab[tabID] != nil
+	}
+
+	var openPeekCount: Int {
+		peeksByTab.count
 	}
 
 	override var activeTargetWebView: MosaicWebView? {
@@ -655,25 +659,50 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 			updateHandoff()
 			return
 		}
-		let webView = ensureTabSession(for: tab).webView
-		if webView.isInFullscreenSession {
-			if let placeholder = webView.fullScreenPlaceholderView, placeholder.superview !== webHost {
-				webHost.mountAutoresizing(placeholder)
+		let switchState = store.runtimeState(for: tabID).sleepState
+		let isColdSwitch = switchState != .active && switchState != .warm
+		let switchStart: SuspendingClock.Instant? = PerformanceMonitor.shared.isEnabled ? .now : nil
+		let webView = PerformanceMonitor.shared.traceMain("tab.switch", minMs: 12, always: isColdSwitch, tally: true) {
+			let webView = ensureTabSession(for: tab).webView
+			if webView.isInFullscreenSession {
+				if let placeholder = webView.fullScreenPlaceholderView, placeholder.superview !== webHost {
+					webHost.mountAutoresizing(placeholder)
+				}
+			} else {
+				webHost.mountAutoresizing(webView)
 			}
-		} else {
-			webHost.mountAutoresizing(webView)
+			if NSApp.isActive {
+				exitAutoPiPIfNeeded(for: tabID)
+			}
+			syncViewportBackgroundColor()
+			pageOverlay.retarget(webView)
+			window?.title = formattedWindowTitle(tab.title)
+			extensionManager?.notifyTabActivated(tab.id, previousTabID: previousTabID == tab.id ? nil : previousTabID, profileID: tab.profileID)
+			updateHandoff()
+			peeksByTab[tabID]?.setParked(false)
+			syncActiveToolbarAndLoading()
+			focusActiveWebViewIfIdle()
+			return webView
+		} fields: { webView in
+			[
+				"state": switchState.rawValue,
+				"host": Perf.host(webView.displayedURL ?? URL(string: tab.url), private: isPrivate),
+				"live_tabs": pool.liveTabCount,
+			]
 		}
-		if NSApp.isActive {
-			exitAutoPiPIfNeeded(for: tabID)
+		if let switchStart, !webView.isClosedPage {
+			let targetURL = webView.displayedURL ?? URL(string: tab.url)
+			webView.doAfterNextPresentationUpdate { [weak self] in
+				guard let self, self.displayedTabID == tabID else { return }
+				let presentMs = PerformanceMonitor.ms(since: switchStart)
+				PerformanceMonitor.shared.tally("tab_present", ms: presentMs, slow: presentMs >= 60)
+				guard isColdSwitch || presentMs >= 60 else { return }
+				PerformanceMonitor.shared.log("tab.switch_present", ms: presentMs) { [
+					"state": switchState.rawValue,
+					"host": Perf.host(targetURL, private: self.isPrivate),
+				] }
+			}
 		}
-		syncViewportBackgroundColor()
-		pageOverlay.retarget(webView)
-		window?.title = formattedWindowTitle(tab.title)
-		extensionManager?.notifyTabActivated(tab.id, previousTabID: previousTabID == tab.id ? nil : previousTabID, profileID: tab.profileID)
-		updateHandoff()
-		peeksByTab[tabID]?.setParked(false)
-		syncActiveToolbarAndLoading()
-		focusActiveWebViewIfIdle()
 	}
 
 	private func focusActiveWebViewIfIdle() {

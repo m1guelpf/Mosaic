@@ -231,6 +231,11 @@ struct PageError: Equatable, Sendable {
 		}
 	}
 
+	static func isIgnorableNavigationError(domain: String, code: Int) -> Bool {
+		(domain == NSURLErrorDomain && code == NSURLErrorCancelled)
+			|| (domain == "WebKitErrorDomain" && (code == 102 || code == 204))
+	}
+
 	static func classify(
 		domain: String,
 		code: Int,
@@ -241,9 +246,7 @@ struct PageError: Equatable, Sendable {
 		trust: CertTrust? = nil,
 		now: Date = .now
 	) -> PageError? {
-		if (domain == NSURLErrorDomain && code == NSURLErrorCancelled)
-			|| (domain == "WebKitErrorDomain" && (code == 102 || code == 204))
-		{
+		if isIgnorableNavigationError(domain: domain, code: code) {
 			return nil
 		}
 		let host = displayHost(for: url)

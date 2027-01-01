@@ -1,4 +1,3 @@
-import os
 import AppKit
 import WebKit
 import WebKitSPI
@@ -26,7 +25,6 @@ final class WebTabSession: MosaicWebViewDelegate {
 	weak var host: MainWindowController?
 	private weak var pool: WebTabPool?
 	private var standaloneRuntimeState = TabRuntimeState(sleepState: .active)
-	private var loadInterval: OSSignpostIntervalState?
 	private var snapshotTask: Task<Void, Never>?
 	private var observations: [NSKeyValueObservation] = []
 
@@ -174,13 +172,6 @@ final class WebTabSession: MosaicWebViewDelegate {
 		}
 	}
 
-	private func endLoadInterval() {
-		if let interval = loadInterval {
-			runtime.signposter.endInterval("PageLoad", interval)
-			loadInterval = nil
-		}
-	}
-
 	func waitUntilReady(timeout: Duration = .seconds(12)) async {
 		await activationTask?.value
 		guard !webView.isClosedPage else { return }
@@ -190,7 +181,6 @@ final class WebTabSession: MosaicWebViewDelegate {
 	func tearDown() {
 		activationTask?.cancel(); activationTask = nil
 		snapshotTask?.cancel(); snapshotTask = nil
-		endLoadInterval()
 		observations.removeAll()
 		host?.mcpController?.notifyTabReset(tabID: tabID)
 		webView.setIconDataHandler(nil)
@@ -201,8 +191,6 @@ final class WebTabSession: MosaicWebViewDelegate {
 	override func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
 		super.webView(webView, didStartProvisionalNavigation: navigation)
 		snapshotTask?.cancel(); snapshotTask = nil
-		endLoadInterval()
-		loadInterval = runtime.signposter.beginInterval("PageLoad")
 		mutateRuntime { $0.isProcessResponsive = true }
 	}
 
@@ -215,7 +203,6 @@ final class WebTabSession: MosaicWebViewDelegate {
 
 	override func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
 		super.webView(webView, didFinish: navigation)
-		endLoadInterval()
 		if let title = webView.title, !title.isEmpty {
 			host?.handleTabNavigation(tabID: tabID, url: nil, title: title, recordHistory: false)
 		}
@@ -225,16 +212,6 @@ final class WebTabSession: MosaicWebViewDelegate {
 			guard let self, !Task.isCancelled, self.webView.window != nil, !self.webView.isLoading, self.webView.overlayState.error == nil else { return }
 			await self.pool?.captureSnapshot(for: self.tabID)
 		}
-	}
-
-	override func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
-		super.webView(webView, didFail: navigation, withError: error)
-		endLoadInterval()
-	}
-
-	override func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
-		super.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
-		endLoadInterval()
 	}
 
 	override func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -273,7 +250,6 @@ final class WebTabSession: MosaicWebViewDelegate {
 	}
 
 	override func handleWebContentProcessDidTerminate(_ webView: WKWebView, reason: MosaicProcessTerminationReason) {
-		endLoadInterval()
 		host?.mcpController?.notifyTabReset(tabID: tabID)
 		mutateRuntime {
 			$0.clearMediaState()

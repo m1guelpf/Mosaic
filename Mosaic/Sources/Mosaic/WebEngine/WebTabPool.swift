@@ -80,7 +80,13 @@ final class WebTabPool {
 		let rect = CGRect(x: 0, y: 0, width: bounds.width, height: min(bounds.height, bounds.width * 10 / 16))
 		let persistsState = session.persistsSessionState
 		let gen = snapshotGenerations[tabID, default: 0]
-		guard let image = await session.webView.snapshot(rect: rect, width: 360),
+		let snapURL = session.webView.url
+		let captured = await PerformanceMonitor.shared.measure("snapshot", minMs: 80, tally: true) {
+			await session.webView.snapshot(rect: rect, width: 360)
+		} fields: { img in
+			["host": Perf.host(snapURL, private: session.isPrivate), "only_if_missing": onlyIfMissing, "ok": img.map { $0.size.width > 0 && $0.size.height > 0 } ?? false]
+		}
+		guard let image = captured,
 		      image.size.width > 0, image.size.height > 0,
 		      sessions[tabID] === session, snapshotGenerations[tabID, default: 0] == gen else
 		{
@@ -196,10 +202,17 @@ final class WebTabPool {
 				session.activationTask = Task { [weak self, weak session, weak webView] in
 					defer { session?.activationTask = nil }
 					guard let self, let webView else { return }
+					var span = PerformanceMonitor.shared.begin("tab.restore")
 					let saved = await persistence.load(for: tabID)
 					guard !Task.isCancelled, self.sessions[tabID]?.webView === webView, !webView.isClosedPage, !webView.isLoading, webView.url == nil else { return }
 					await webView.restoreHibernationData(saved)
 					guard !Task.isCancelled, self.sessions[tabID]?.webView === webView, !webView.isClosedPage else { return }
+					span.finish { [
+						"host": Perf.host(webView.url ?? url, private: isPrivate),
+						"nav_kb": Perf.kb(saved.interactionState?.count ?? 0),
+						"ss_kb": Perf.kb(saved.sessionStorage?.count ?? 0),
+						"fallback_load": webView.url == nil && url != nil,
+					] }
 					if webView.url == nil, let url {
 						webView.loadNavigableURL(url)
 					}
@@ -250,20 +263,25 @@ final class WebTabPool {
 	@discardableResult
 	func suspendTab(_ tabID: UUID) async -> Bool {
 		guard let session = sessions[tabID], session.runtimeState.sleepState == .warm, !session.hasPendingRevealReload else { return false }
-		_ = await captureSnapshot(for: tabID, onlyIfMissing: true)
-		if !session.isPrivate, session.webView.isInteractivePage, session.runtimeState.isProcessResponsive {
-			session.suspendedSessionStorage = try? await session.webView.fetchData(of: .sessionStorage)
+		let url = session.webView.url
+		return await PerformanceMonitor.shared.measure("tab.suspend", signpost: true) {
+			_ = await captureSnapshot(for: tabID, onlyIfMissing: true)
+			if !session.isPrivate, session.webView.isInteractivePage, session.runtimeState.isProcessResponsive {
+				session.suspendedSessionStorage = try? await session.webView.fetchData(of: .sessionStorage)
+			}
+			guard sessions[tabID] === session, session.runtimeState.sleepState == .warm else { return false }
+			session.webView.translation.handleSuspension()
+			guard await session.webView.suspendPage(), sessions[tabID] === session else { return false }
+			if session.runtimeState.sleepState == .warm {
+				session.setSleepState(.suspended)
+				return true
+			}
+			session.suspendedSessionStorage = nil
+			await session.resumeOrReload()
+			return false
+		} fields: { ok in
+			["host": Perf.host(url, private: session.isPrivate), "ok": ok]
 		}
-		guard sessions[tabID] === session, session.runtimeState.sleepState == .warm else { return false }
-		session.webView.translation.handleSuspension()
-		guard await session.webView.suspendPage(), sessions[tabID] === session else { return false }
-		if session.runtimeState.sleepState == .warm {
-			session.setSleepState(.suspended)
-			return true
-		}
-		session.suspendedSessionStorage = nil
-		await session.resumeOrReload()
-		return false
 	}
 
 	@discardableResult
@@ -272,26 +290,30 @@ final class WebTabPool {
 		if checkBeforeUnload, session.isHibernationProtected {
 			return false
 		}
-		session.hibernationPhase = .saving(reactivated: false)
-		defer { session.hibernationPhase = .idle }
-
-		if checkBeforeUnload, !(await session.probeBeforeUnloadForLifecycle()) {
-			return false
-		}
-		guard sessions[tabID] === session, case .saving(reactivated: false) = session.hibernationPhase, !session.webView.isClosedPage else { return false }
-		if shouldCaptureSnapshot {
-			_ = await captureSnapshot(for: tabID, onlyIfMissing: true)
-		}
-		await persistState(of: session, for: tabID)
-		guard sessions[tabID] === session, case .saving(reactivated: false) = session.hibernationPhase, !session.webView.isClosedPage else {
-			if sessions[tabID] == nil {
-				await persistence.remove(for: tabID)
+		let url = session.webView.url
+		return await PerformanceMonitor.shared.measure("tab.hibernate", signpost: true) {
+			session.hibernationPhase = .saving(reactivated: false)
+			defer { session.hibernationPhase = .idle }
+			if checkBeforeUnload, !(await session.probeBeforeUnloadForLifecycle()) {
+				return false
 			}
-			return false
+			guard sessions[tabID] === session, case .saving(reactivated: false) = session.hibernationPhase, !session.webView.isClosedPage else { return false }
+			if shouldCaptureSnapshot {
+				_ = await captureSnapshot(for: tabID, onlyIfMissing: true)
+			}
+			await persistState(of: session, for: tabID)
+			guard sessions[tabID] === session, case .saving(reactivated: false) = session.hibernationPhase, !session.webView.isClosedPage else {
+				if sessions[tabID] == nil {
+					await persistence.remove(for: tabID)
+				}
+				return false
+			}
+			evictSession(for: tabID)
+			store?.setSleepState(.hibernated, for: tabID)
+			return true
+		} fields: { ok in
+			["host": Perf.host(url, private: session.isPrivate), "ok": ok]
 		}
-		evictSession(for: tabID)
-		store?.setSleepState(.hibernated, for: tabID)
-		return true
 	}
 
 	func closeTab(_ tabID: UUID, keepSnapshot: Bool = false) {

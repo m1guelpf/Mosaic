@@ -338,25 +338,29 @@ final class MCPBridgeController {
 	}
 
 	func callTool(name: String, arguments: [String: Value]? = nil, callerName: String? = nil) async -> CallTool.Result {
-		let params = arguments ?? [:]
-		var trackedTabID: UUID?
-		if let targetTab = params["tabID"]?.stringValue.flatMap(UUID.init(uuidString:)).flatMap({ store.tabs[id: $0] }),
-		   targetTab.kind == .agent,
-		   let status = activityStatus(tool: name, params: params, tab: targetTab)
-		{
-			store.beginAgentActivity(tabID: targetTab.id, status: status, agentName: callerName)
-			trackedTabID = targetTab.id
-		}
-		defer {
-			if let trackedTabID {
-				store.endAgentActivity(tabID: trackedTabID)
+		await PerformanceMonitor.shared.measure("mcp.tool") {
+			let params = arguments ?? [:]
+			var trackedTabID: UUID?
+			if let targetTab = params["tabID"]?.stringValue.flatMap(UUID.init(uuidString:)).flatMap({ store.tabs[id: $0] }),
+			   targetTab.kind == .agent,
+			   let status = activityStatus(tool: name, params: params, tab: targetTab)
+			{
+				store.beginAgentActivity(tabID: targetTab.id, status: status, agentName: callerName)
+				trackedTabID = targetTab.id
 			}
-		}
-		do {
-			guard let host else { throw MCPToolError(message: "browser host unavailable") }
-			return try await dispatch(name: name, params: params, host: host, callerName: callerName)
-		} catch {
-			return Self.errorResult(error.localizedDescription)
+			defer {
+				if let trackedTabID {
+					store.endAgentActivity(tabID: trackedTabID)
+				}
+			}
+			do {
+				guard let host else { throw MCPToolError(message: "browser host unavailable") }
+				return try await dispatch(name: name, params: params, host: host, callerName: callerName)
+			} catch {
+				return Self.errorResult(error.localizedDescription)
+			}
+		} fields: { result in
+			["tool": name, "is_error": result.isError == true]
 		}
 	}
 

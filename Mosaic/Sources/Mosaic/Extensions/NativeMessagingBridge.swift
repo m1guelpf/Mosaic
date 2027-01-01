@@ -199,23 +199,27 @@ final class NativeMessagingBridge {
 	// MARK: - Sessions
 
 	func sendOneShot(jsonObject: Any, extensionID: UUID, hostName: String, chromeID: String) async throws -> Any {
-		let frame = try NativeMessagingFraming.encodeFrame(jsonObject: jsonObject)
-		let id = UUID()
-		let result: SendableBox = try await withTaskCancellationHandler {
-			try Task.checkCancellation()
-			try checkCapacity(for: extensionID)
-			return try await withCheckedThrowingContinuation { reply in
-				let process = makeProcess(id, hostName: hostName, chromeID: chromeID)
-				sessions[id] = Session(extensionID: extensionID, process: process, request: reply)
-				process.write(frame, closeAfterWrite: true)
-				process.start()
+		try await PerformanceMonitor.shared.measure("ext.native", minMs: 50) {
+			let frame = try NativeMessagingFraming.encodeFrame(jsonObject: jsonObject)
+			let id = UUID()
+			let result: SendableBox = try await withTaskCancellationHandler {
+				try Task.checkCancellation()
+				try checkCapacity(for: extensionID)
+				return try await withCheckedThrowingContinuation { reply in
+					let process = makeProcess(id, hostName: hostName, chromeID: chromeID)
+					sessions[id] = Session(extensionID: extensionID, process: process, request: reply)
+					process.write(frame, closeAfterWrite: true)
+					process.start()
+				}
+			} onCancel: {
+				Task { @MainActor [weak self] in
+					self?.finish(id, error: CancellationError(), immediate: true)
+				}
 			}
-		} onCancel: {
-			Task { @MainActor [weak self] in
-				self?.finish(id, error: CancellationError(), immediate: true)
-			}
+			return result.value
+		} outcomeFields: { ok in
+			["host": hostName, "ok": ok]
 		}
-		return result.value
 	}
 
 	func connect(

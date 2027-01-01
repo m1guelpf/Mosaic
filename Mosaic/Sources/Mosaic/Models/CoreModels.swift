@@ -644,7 +644,7 @@ struct SpaceTheme: Equatable, Hashable, Sendable, Identifiable {
 
 enum TabKind: String, Equatable, Hashable, Sendable { case favorite, pinned, today, agent }
 
-enum TabSleepState: Equatable, Hashable, Sendable {
+enum TabSleepState: String, Equatable, Hashable, Sendable {
 	case cold, active, warm, suspended, hibernated
 	var isLive: Bool {
 		self == .active || self == .warm || self == .suspended

@@ -115,6 +115,8 @@ final class CommandPaletteController {
 		originTabID: UUID? = nil, activeURLString: String? = nil, activeTitle: String? = nil,
 		liveTabIDs: Set<UUID> = [], includeOpenTabs: Bool = true
 	) {
+		var span = PerformanceMonitor.shared.beginMain("palette.open")
+		defer { span.end() }
 		cancelPendingTasks()
 		self.store = store
 		let resolvedProfileID = profileID ?? store?.activeProfile?.id
@@ -129,6 +131,11 @@ final class CommandPaletteController {
 		if effectiveMode == .history {
 			configureHistoryMode()
 			panel.present(relativeTo: parentWindow, anchorView: anchorView, swallowView: swallowView, height: historyModel.targetPanelHeight, selectAll: false)
+			span.finish(minMs: 15, tally: true) { [
+				"mode": "history",
+				"tabs": 0,
+				"visits": historyModel.visits.count,
+			] }
 			return
 		}
 
@@ -139,6 +146,7 @@ final class CommandPaletteController {
 		} else {
 			[]
 		}
+		let mostVisited = isPrivate ? [] : (store?.mostVisitedHistory(limit: 20, profileID: resolvedProfileID) ?? [])
 		context = PaletteContext(
 			mode: effectiveMode.rankerMode ?? .openLocation,
 			query: "",
@@ -152,7 +160,7 @@ final class CommandPaletteController {
 			originTitle: activeTitle?.nonEmptyTrimmed ?? (includeOpenTabs ? store?.activeTab?.displayTitle : nil),
 			tabs: profileTabs,
 			liveTabIDs: liveTabIDs,
-			mostVisited: isPrivate ? [] : (store?.mostVisitedHistory(limit: 20, profileID: resolvedProfileID) ?? []),
+			mostVisited: mostVisited,
 			commands: effectiveMode == .command ? CommandRegistry.paletteCommands(isPrivate: isPrivate) : []
 		)
 
@@ -160,6 +168,11 @@ final class CommandPaletteController {
 		panel.setHeader(placeholder: effectiveMode.placeholder, text: prefilled ? (originURL ?? "") : "")
 		rerankAndUpdateUI(preserveSelection: false)
 		panel.present(relativeTo: parentWindow, anchorView: anchorView, swallowView: swallowView, height: Self.defaultPanelHeight, selectAll: prefilled)
+		span.finish(minMs: 15, tally: true) { [
+			"mode": "\(effectiveMode)",
+			"tabs": profileTabs.count,
+			"most_visited": mostVisited.count,
+		] }
 	}
 
 	func dismiss(restoreFocus: Bool = true) {

@@ -353,12 +353,14 @@ final class AdblockManager {
 		stagedFiles: [String: (data: Data, sha256: String)] = [:],
 		beforePersist: (() -> Void)? = nil
 	) async throws {
+		var span = PerformanceMonitor.shared.begin("adblock.sync")
 		let dir = await ensureCacheLoaded()
 		dnrSyncToken &+= 1
 		let token = dnrSyncToken
 		let activeKeys = activeManagedLists().map(\.cacheKey)
 		guard !activeKeys.isEmpty else {
 			setDNRBundle(lists: [], count: 0, keys: [], signature: nil)
+			span.finish { ["mode": "empty", "rules": 0, "chunks": 0] }
 			return
 		}
 
@@ -389,6 +391,7 @@ final class AdblockManager {
 				if resolved.dirtyFingerprints != nil {
 					await persistDisk(stagedFiles: [:])
 				}
+				span.finish { ["mode": "cache_hit", "rules": manifest.bundleRuleCount, "chunks": existing.count] }
 				return
 			}
 		}
@@ -404,6 +407,7 @@ final class AdblockManager {
 		manifest.bundleRuleCount = prepared.ruleCount
 		beforePersist?()
 		await persistDisk(stagedFiles: stagedFiles)
+		span.finish { ["mode": "compile", "rules": prepared.ruleCount, "chunks": compiled.count] }
 	}
 
 	private func setDNRBundle(lists: [WKContentRuleList], count: Int, keys: Set<String>, signature: String?) {

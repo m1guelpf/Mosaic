@@ -725,12 +725,16 @@ final class BrowserStore {
 
 	func writeDB(_ updates: (Database) throws -> Void) {
 		guard let database else { return }
-		withErrorReporting { try database.write(updates) }
+		PerformanceMonitor.shared.traceMain("db.write", minMs: 10, tally: true) {
+			withErrorReporting { try database.write(updates) }
+		}
 	}
 
 	func readDB<T>(default fallback: @autoclosure () -> T, _ body: (Database) throws -> T) -> T {
 		guard let database else { return fallback() }
-		return withErrorReporting { try database.read(body) } ?? fallback()
+		return PerformanceMonitor.shared.traceMain("db.read", minMs: 10, tally: true) {
+			withErrorReporting { try database.read(body) } ?? fallback()
+		}
 	}
 
 	@discardableResult

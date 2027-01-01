@@ -150,7 +150,9 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	private var isAutoReloadingAfterTermination = false
 	private(set) var pendingRevealReload: PageBanner.ReloadReason?
 	private var unresponsiveTask: Task<Void, Never>?
+	private var unresponsiveSince: SuspendingClock.Instant?
 	private var trustEvaluationTask: Task<Void, Never>?
+	private let navPerf: NavigationPerfTracker
 
 	var hasPendingRevealReload: Bool {
 		pendingRevealReload != nil
@@ -183,7 +185,8 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		ownerTabID: UUID? = nil,
 		store: BrowserStore? = nil,
 		runtime: MosaicEngineRuntime,
-		initialHost: String? = nil
+		initialHost: String? = nil,
+		surface: WebSurface = .tab
 	) {
 		self.webView = webView
 		self.profileID = profileID
@@ -191,6 +194,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		self.ownerTabID = ownerTabID
 		self.store = store
 		self.runtime = runtime
+		navPerf = NavigationPerfTracker(surface: surface, isPrivate: isPrivate)
 		super.init()
 		webView.navigationDelegate = self
 		webView.uiDelegate = self
@@ -307,6 +311,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		finishClose(allowed: true)
 		hoverPreconnectTask?.cancel()
 		hoverPreconnectTask = nil
+		navPerf.reset()
 		cancelTrustEvaluation()
 		pendingPreconnectOrigin = nil
 		clearUnresponsiveState()
@@ -398,15 +403,15 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	func resumeOrReload() async {
+		var span = PerformanceMonitor.shared.begin("tab.resume")
 		let resumed = await webView.resumePage()
 		guard webView.navigationDelegate === self, !webView.isClosedPage else { return }
+		var didReload = false
 		if let reason = pendingRevealReload {
 			pendingRevealReload = nil
-			if webView.webProcessPID > 0 {
-				reloadAfterTermination(reason: reason)
-			}
+			if webView.webProcessPID > 0 { reloadAfterTermination(reason: reason); didReload = true }
 		} else if !resumed, webView.webProcessPID > 0 {
-			webView.reload()
+			webView.reload(); didReload = true
 		} else if resumed {
 			webView.allowMediaIfReady()
 			webView.find.resumePendingSearch()
@@ -414,6 +419,11 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 				runtime.notificationManager?.syncPermission(for: host, profileID: profileID, on: webView, live: true)
 			}
 		}
+		span.finish { [
+			"host": Perf.host(webView.displayedURL ?? webView.url, private: isPrivate),
+			"ok": resumed,
+			"reloaded": didReload,
+		] }
 	}
 
 	private func reloadAfterTermination(reason: PageBanner.ReloadReason) {
@@ -432,6 +442,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	private func clearUnresponsiveState() {
 		unresponsiveTask?.cancel()
 		unresponsiveTask = nil
+		unresponsiveSince = nil
 		webView.overlayState.clearBanner(.unresponsive)
 	}
 
@@ -475,6 +486,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		cancelTrustEvaluation()
 		let info = MosaicNavigationErrorInfo(error: error)
 		let failedURL = info.failingURL ?? webView.pendingMainFrameURL ?? webView.url
+		navPerf.fail(url: failedURL, provisional: isProvisional, domain: info.domain, code: info.code)
 		let matchedTrust: SecTrust? = info.copyPeerTrust() ?? {
 			guard let pending = pendingServerTrust,
 			      failedURL?.host(percentEncoded: false)?.lowercased() == pending.host else { return nil }
@@ -524,6 +536,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	func webView(_: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
 		isProcessResponsive = true
 		activeNavigation = navigation
+		navPerf.startNavigation(pid: webView.webProcessPID)
 		cancelTrustEvaluation()
 		pendingHTTPExpectedLength = nil
 		pendingServerTrust = nil
@@ -542,6 +555,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	func webView(_ webView: WKWebView, didCommit _: WKNavigation!) {
+		navPerf.didCommit()
 		self.webView.find.invalidateSearch()
 		cancelTrustEvaluation()
 		pendingServerTrust = nil
@@ -572,6 +586,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		if isCurrentNavigation(navigation) {
 			self.webView.find.resumePendingSearch()
 			self.webView.translation.handleDidFinish()
+			navPerf.finish(webView: webView, status: self.webView.lastMainFrameHTTPStatus)
 		}
 		guard isCurrentNavigation(navigation),
 		      let expectedLength = pendingHTTPExpectedLength, expectedLength != 0,
@@ -630,28 +645,34 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 			webView.loadNavigableURL(url)
 			return .cancel
 		}
-		if navigationAction.targetFrame?.isMainFrame != false {
-			let url = navigationAction.request.url
-			if let url {
-				self.webView.pendingMainFrameURL = url
-			}
-			if let host = url?.host(percentEncoded: false) {
-				if let bypassed = contentBlockersBypassedHost, host.caseInsensitiveCompare(bypassed) != .orderedSame {
-					contentBlockersBypassedHost = nil
+		let isMainFrame = navigationAction.targetFrame?.isMainFrame != false
+		let url = navigationAction.request.url
+		return await PerformanceMonitor.shared.measure("nav.policy", minMs: 15) {
+			if isMainFrame {
+				if let url {
+					self.webView.pendingMainFrameURL = url
 				}
-				syncContentRuleLists(for: host)
+				if let host = url?.host(percentEncoded: false) {
+					if let bypassed = contentBlockersBypassedHost, host.caseInsensitiveCompare(bypassed) != .orderedSame {
+						contentBlockersBypassedHost = nil
+					}
+					syncContentRuleLists(for: host)
+				}
+				if !isPrivate, let eligibleHost = url.flatMap(WebNotificationManager.eligibleHost(for:)) {
+					runtime.notificationManager?.syncPermission(for: eligibleHost, profileID: profileID, on: self.webView)
+				}
 			}
-			if !isPrivate, let eligibleHost = url.flatMap(WebNotificationManager.eligibleHost(for:)) {
-				runtime.notificationManager?.syncPermission(for: eligibleHost, profileID: profileID, on: self.webView)
+			if let url, url.isHTTPOrHTTPS {
+				await runtime.extensionManager?.ensureExtensionsLoaded(for: url, profileID: profileID, isPrivate: isPrivate)
 			}
+			return .allow
+		} fields: { _ in
+			["host": Perf.host(url, private: isPrivate), "main_frame": isMainFrame]
 		}
-		if let url = navigationAction.request.url, url.isHTTPOrHTTPS {
-			await runtime.extensionManager?.ensureExtensionsLoaded(for: url, profileID: profileID, isPrivate: isPrivate)
-		}
-		return .allow
 	}
 
 	func webView(_: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+		if navigationResponse.isForMainFrame { navPerf.didReceiveResponse() }
 		if navigationResponse.isForMainFrame, let http = navigationResponse.response as? HTTPURLResponse {
 			webView.lastMainFrameHTTPStatus = http.statusCode
 			if http.statusCode >= 400 {
@@ -732,16 +753,30 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	@objc(_webViewWebProcessDidBecomeUnresponsive:)
-	func _webViewWebProcessDidBecomeUnresponsive(_: WKWebView) {
+	func _webViewWebProcessDidBecomeUnresponsive(_ webView: WKWebView) {
 		isProcessResponsive = false
+		if PerformanceMonitor.shared.isEnabled {
+			unresponsiveSince = .now
+			PerformanceMonitor.shared.log("webproc.unresponsive") { [
+				"host": Perf.host(webView.url ?? self.webView.pendingMainFrameURL, private: isPrivate),
+				"pid": webView.webProcessPID,
+				"in_window": webView.window != nil,
+			] }
+		}
 		onProcessResponsivenessChanged?(false)
 		finishClose(allowed: true)
 		scheduleUnresponsiveBanner(after: .milliseconds(2500))
 	}
 
 	@objc(_webViewWebProcessDidBecomeResponsive:)
-	func _webViewWebProcessDidBecomeResponsive(_: WKWebView) {
+	func _webViewWebProcessDidBecomeResponsive(_ webView: WKWebView) {
 		isProcessResponsive = true
+		if let since = unresponsiveSince {
+			PerformanceMonitor.shared.log("webproc.responsive", ms: PerformanceMonitor.ms(since: since)) { [
+				"host": Perf.host(webView.url ?? self.webView.pendingMainFrameURL, private: isPrivate),
+				"pid": webView.webProcessPID,
+			] }
+		}
 		onProcessResponsivenessChanged?(true)
 		clearUnresponsiveState()
 	}
@@ -756,6 +791,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	func handleWebContentProcessDidTerminate(_ webView: WKWebView, reason: MosaicProcessTerminationReason) {
+		navPerf.reset()
 		self.webView.find.invalidateSearch()
 		self.webView.translation.reset()
 		isProcessResponsive = true

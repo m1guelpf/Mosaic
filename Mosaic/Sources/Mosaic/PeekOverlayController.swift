@@ -82,7 +82,7 @@ final class PeekOverlayController: NSViewController {
 		webView = wv
 		webDelegate = MosaicWebViewDelegate(
 			webView: wv, profileID: profileID, isPrivate: isPrivate, ownerTabID: tabID,
-			store: store, runtime: runtime, initialHost: url.normalizedHost
+			store: store, runtime: runtime, initialHost: url.normalizedHost, surface: .peek
 		)
 		super.init(nibName: nil, bundle: nil)
 		webDelegate.openBlankInSameView = true
