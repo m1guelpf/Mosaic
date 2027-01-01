@@ -12,6 +12,7 @@ final class MosaicEngineRuntime {
 	private(set) var contentRuleGeneration = 0
 	weak var extensionManager: ExtensionManager?
 	weak var notificationManager: WebNotificationManager?
+	let downloadManager: DownloadManager
 	var onOpenInMosaicLite: (@MainActor (URL) -> Void)?
 	var onOpenInIncognitoWindow: (@MainActor (URL) -> Void)?
 	private struct PreconnectKey: Hashable {
@@ -34,7 +35,9 @@ final class MosaicEngineRuntime {
 	private var networkMonitor: NWPathMonitor?
 	private var lastNetworkSatisfied: Bool?
 
-	init() {}
+	init(downloadManager: DownloadManager = .shared) {
+		self.downloadManager = downloadManager
+	}
 
 	func updateContentRuleLists(_ lists: [WKContentRuleList], generation: Int) {
 		contentRuleLists = lists

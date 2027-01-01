@@ -12,7 +12,6 @@ import SecurityInterface
 final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
 	let store: BrowserStore
 	let pool: WebTabPool
-	let downloadManager: DownloadManager
 	let adblockManager: AdblockManager
 	let extensionProfileID: UUID?
 	let mcpController: MCPBridgeController?
@@ -22,6 +21,10 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	let sidebarLayout: SidebarContainerController
 	let extensionSidebarPanel = ExtensionSidebarPanelView()
 	let tabSwitcher: TabSwitcherOverlayView
+
+	var downloadManager: DownloadManager {
+		pool.runtime.downloadManager
+	}
 
 	var extensionManager: ExtensionManager? {
 		pool.runtime.extensionManager
@@ -124,6 +127,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	var performanceMonitor = PerformanceMonitor.shared
 	private var appliedThemePalette: SpacePalette?
 	private var lastAnimatedDownloadID: Int?
+	var confirmActiveDownloadsClose: @MainActor (NSAlert, NSWindow) async -> Bool = { await $0.confirm(in: $1) }
 	private var autoPiPTabID: UUID?
 	private var autoPiPTimeout: Task<Void, Never>?
 	private var appActivationObservers: [NotificationCenter.ObservationToken] = []
@@ -139,7 +143,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	init(
 		store: BrowserStore, pool: WebTabPool, adblockManager: AdblockManager,
 		extensionProfileID: UUID? = nil, mcpController: MCPBridgeController? = nil,
-		updater: AppUpdater? = nil, downloadManager: DownloadManager = .shared,
+		updater: AppUpdater? = nil,
 		initialFrame: NSRect? = nil, cascadeOffset: CGFloat = 0
 	) {
 		self.store = store
@@ -148,12 +152,12 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		self.extensionProfileID = extensionProfileID
 		self.mcpController = mcpController
 		self.updater = store.isPrivate ? nil : updater
-		self.downloadManager = downloadManager
-		lastAnimatedDownloadID = downloadManager.lastStartedEvent?.id
-		lifecycleManager = store.isPrivate ? nil : TabLifecycleManager(pool: pool, downloadManager: downloadManager)
+		let downloads = pool.runtime.downloadManager
+		lastAnimatedDownloadID = downloads.lastStartedEvent?.id
+		lifecycleManager = store.isPrivate ? nil : TabLifecycleManager(pool: pool)
 		sidebarController = SidebarViewController(
 			store: store, adblockManager: adblockManager,
-			updater: self.updater, downloadManager: downloadManager
+			updater: self.updater, downloadManager: downloads
 		)
 		sidebarLayout = SidebarContainerController(isPrivate: store.isPrivate)
 		tabSwitcher = TabSwitcherOverlayView(store: store, pool: pool)
@@ -242,6 +246,25 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		sidebarController.view.needsLayout = true
 	}
 
+	private var activePrivateDownloadCount: Int {
+		guard isPrivate, let profileID = store.activeProfile?.id else { return 0 }
+		return downloadManager.activeDownloadCount(profileID: profileID)
+	}
+
+	override func makeCloseConfirmation(for window: NSWindow) -> (@MainActor () async -> Bool)? {
+		let downloads = activePrivateDownloadCount
+		let unload = super.makeCloseConfirmation(for: window)
+		guard downloads > 0 || unload != nil else { return nil }
+		return { [weak self, weak window] in
+			guard let self, let window else { return false }
+			if downloads > 0 {
+				let alert = NSAlert.downloadInterrupt(count: downloads, action: .closeIncognitoWindow)
+				guard await self.confirmActiveDownloadsClose(alert, window) else { return false }
+			}
+			return await unload?() ?? true
+		}
+	}
+
 	func windowWillClose(_: Notification) {
 		tabSwitcher.cancel()
 		loadingIndicator.retarget(nil)
@@ -282,6 +305,9 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		auxiliaryWindows.removeAll()
 		if isPrivate {
 			closeExtensionSidebar()
+			for profile in store.profiles {
+				downloadManager.cancelActive(profileID: profile.id)
+			}
 			for session in pool.liveSessions {
 				pool.closeTab(session.tabID)
 			}

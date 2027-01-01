@@ -752,7 +752,7 @@ extension LiveSuite {
 				}
 
 				let downloads = DownloadManager(destinationDirectory: dlDir)
-				let runtime = MosaicEngineRuntime()
+				let runtime = MosaicEngineRuntime(downloadManager: downloads)
 				let host = LiveMCPHost()
 				host.downloadManager = downloads
 				let controller = host.makeController(socketPath: Self.tempSocketPath())
@@ -769,7 +769,6 @@ extension LiveSuite {
 					let wv = runtime.makeWebView(profileID: tab.profileID, isPrivate: true)
 					wv.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
 					let delegate = MosaicWebViewDelegate(webView: wv, profileID: tab.profileID, isPrivate: false, ownerTabID: tab.id, runtime: runtime)
-					delegate.downloadManager = downloads
 					delegate.onInterceptDialog = { request in
 						guard let controller else { return nil }
 						return await controller.interceptPageDialog(tabID: tab.id, isAgentTab: true, request: request)

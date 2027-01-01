@@ -53,7 +53,9 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 	}
 
 	private struct PendingSaveAs {
+		weak var download: WKDownload?
 		let tabID: UUID?
+		let profileID: UUID?
 		let isPrivate: Bool
 		weak var hostWindow: NSWindow?
 	}
@@ -70,6 +72,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 	@ObservationIgnored private var nextID = 1
 	@ObservationIgnored private var activeTransfers: [Int: ActiveTransfer] = [:]
 	@ObservationIgnored private var pendingSaveAs: [ObjectIdentifier: PendingSaveAs] = [:]
+	@ObservationIgnored private var pendingCancellations: [UUID: Task<Void, Never>] = [:]
 	@ObservationIgnored private var tabDownloadStreams: [TabDownloadStream] = []
 
 	init(destinationDirectory: URL? = nil) {
@@ -79,6 +82,14 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 
 	var activeDownloadTabIDs: Set<UUID> {
 		Set(items.lazy.filter { $0.status == .inProgress }.compactMap(\.sourceTabID))
+	}
+
+	var hasPendingTransfers: Bool {
+		!pendingSaveAs.isEmpty || items.contains { $0.status == .inProgress } || !pendingCancellations.isEmpty
+	}
+
+	func activeDownloadCount(profileID: UUID? = nil) -> Int {
+		items.count { $0.status == .inProgress && (profileID == nil || $0.sourceProfileID == profileID) }
 	}
 
 	func captureWebKitDownload(
@@ -168,6 +179,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 	func attach(
 		_ download: WKDownload,
 		fromTabID tabID: UUID? = nil,
+		fromProfileID profileID: UUID? = nil,
 		isPrivate: Bool = false,
 		promptForDestination: Bool = false,
 		hostWindow: NSWindow? = nil,
@@ -177,20 +189,20 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 			return existing
 		}
 		if promptForDestination {
-			pendingSaveAs[ObjectIdentifier(download)] = PendingSaveAs(tabID: tabID, isPrivate: isPrivate, hostWindow: hostWindow)
+			pendingSaveAs[ObjectIdentifier(download)] = PendingSaveAs(download: download, tabID: tabID, profileID: profileID, isPrivate: isPrivate, hostWindow: hostWindow)
 			download.delegate = self
 			return nil
 		}
-		return registerWebKitTransfer(download, fromTabID: tabID, isPrivate: isPrivate, sourceWindow: hostWindow ?? download.webView?.window, silent: silent)
+		return registerWebKitTransfer(download, fromTabID: tabID, fromProfileID: profileID, isPrivate: isPrivate, sourceWindow: hostWindow ?? download.webView?.window, silent: silent)
 	}
 
 	private func registerWebKitTransfer(
-		_ download: WKDownload, fromTabID tabID: UUID?, isPrivate: Bool, sourceWindow: NSWindow?, filename: String? = nil, silent: Bool = false
+		_ download: WKDownload, fromTabID tabID: UUID?, fromProfileID profileID: UUID? = nil, isPrivate: Bool, sourceWindow: NSWindow?, filename: String? = nil, silent: Bool = false
 	) -> Int {
 		let sourceURL = download.originalRequest?.url ?? URL(string: "about:blank")!
 		let item = registerItem(
 			sourceURL: sourceURL, filename: Self.sanitizeFilename(filename ?? sourceURL.lastPathComponent),
-			sourceTabID: tabID, isPrivate: isPrivate, sourceWindow: sourceWindow, silent: silent
+			sourceTabID: tabID, sourceProfileID: profileID, isPrivate: isPrivate, sourceWindow: sourceWindow, silent: silent
 		)
 		download.delegate = self
 		activeTransfers[item.id] = ActiveTransfer(source: .webKit(download), observations: makeProgressObservations(download.progress, for: item.id))
@@ -277,13 +289,46 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 		return id
 	}
 
+	private func cancelWebKitDownload(_ download: WKDownload) {
+		download.delegate = nil
+		let id = UUID()
+		pendingCancellations[id] = Task { @MainActor [weak self] in
+			_ = await download.cancel()
+			self?.pendingCancellations.removeValue(forKey: id)
+		}
+	}
+
 	func cancel(_ id: Int) {
 		guard let transfer = activeTransfers[id] else { return }
+		finish(id: id, status: .cancelled)
 		switch transfer.source {
 			case let .webKit(download):
-				Task { @MainActor [weak self] in _ = await download.cancel(); self?.finish(id: id, status: .cancelled) }
+				cancelWebKitDownload(download)
 			case let .task(task):
-				task.cancel(); finish(id: id, status: .cancelled)
+				task.cancel()
+		}
+	}
+
+	func cancelActive(profileID: UUID? = nil) {
+		for (key, pending) in pendingSaveAs where profileID == nil || pending.profileID == profileID {
+			pendingSaveAs.removeValue(forKey: key)
+			if let download = pending.download {
+				cancelWebKitDownload(download)
+			}
+		}
+		for item in items where item.status == .inProgress && (profileID == nil || item.sourceProfileID == profileID) {
+			cancel(item.id)
+		}
+	}
+
+	func cancelAllActive(timeout: Duration = .milliseconds(400)) async {
+		cancelActive()
+		let tasks = Array(pendingCancellations.values)
+		guard !tasks.isEmpty else { return }
+		_ = await withTimeout(timeout) {
+			for task in tasks {
+				await task.value
+			}
 		}
 	}
 
@@ -398,19 +443,23 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 	// MARK: - WKDownloadDelegate
 
 	func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? {
+		guard download.delegate === self else { return nil }
 		let dir = resolvedDownloadsDirectory()
 		let safeName = Self.sanitizeFilename(suggestedFilename)
+		let key = ObjectIdentifier(download)
 		let id: Int
 		let destination: URL
-		if let pending = pendingSaveAs.removeValue(forKey: ObjectIdentifier(download)) {
+		if let pending = pendingSaveAs[key] {
 			let win = pending.hostWindow ?? download.webView?.window
-			guard let chosen = await chooseSaveDestination(suggestedFilename: safeName, directory: dir, hostWindow: win) else { return nil }
+			let chosen = await chooseSaveDestination(suggestedFilename: safeName, directory: dir, hostWindow: win)
+			guard pendingSaveAs.removeValue(forKey: key) != nil, let chosen, download.delegate === self else { return nil }
 			try? FileManager.default.removeItem(at: chosen)
 			destination = chosen
-			id = registerWebKitTransfer(download, fromTabID: pending.tabID, isPrivate: pending.isPrivate, sourceWindow: win, filename: chosen.lastPathComponent)
+			id = registerWebKitTransfer(download, fromTabID: pending.tabID, fromProfileID: pending.profileID, isPrivate: pending.isPrivate, sourceWindow: win, filename: chosen.lastPathComponent)
 		} else {
 			id = activeID(for: download) ?? registerWebKitTransfer(download, fromTabID: nil, isPrivate: false, sourceWindow: download.webView?.window)
 			destination = await Task.detached(priority: .userInitiated) { Self.uniqueDestinationURL(in: dir, filename: safeName) }.value
+			guard download.delegate === self, activeTransfers[id] != nil else { return nil }
 		}
 		applyMetadata(id, destination: destination, mime: response.mimeType, totalBytes: response.expectedContentLength, markWritten: false)
 		return destination
@@ -539,11 +588,11 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 
 	private func registerItem(
 		sourceURL: URL, filename: String, mimeType: String? = nil, totalBytes: Int64 = -1,
-		sourceTabID: UUID? = nil, isPrivate: Bool = false, sourceWindow: NSWindow? = nil, silent: Bool = false
+		sourceTabID: UUID? = nil, sourceProfileID: UUID? = nil, isPrivate: Bool = false, sourceWindow: NSWindow? = nil, silent: Bool = false
 	) -> DownloadItem {
 		let item = DownloadItem(
 			id: nextID, sourceURL: sourceURL, filename: filename, mimeType: mimeType,
-			totalBytes: totalBytes, sourceTabID: sourceTabID, isPrivate: isPrivate
+			totalBytes: totalBytes, sourceTabID: sourceTabID, sourceProfileID: sourceProfileID, isPrivate: isPrivate
 		)
 		nextID += 1
 		items.insert(item, at: 0)

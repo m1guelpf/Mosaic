@@ -1384,6 +1384,22 @@ extension NSMenuItem {
 
 @MainActor
 extension NSAlert {
+	enum DownloadInterruptAction {
+		case quit, restart, closeIncognitoWindow
+	}
+
+	static func downloadInterrupt(count: Int, action: DownloadInterruptAction) -> NSAlert {
+		let (title, gerund, confirm): (String, String, String) = switch action {
+			case .quit: ("Are you sure you want to quit Mosaic?", "Quitting Mosaic", "Quit")
+			case .restart: ("Are you sure you want to restart Mosaic?", "Restarting Mosaic", "Restart")
+			case .closeIncognitoWindow: ("Are you sure you want to close this Incognito window?", "Closing this window", "Close Window")
+		}
+		let message = count == 1
+			? "1 download is in progress. \(gerund) will cancel it."
+			: "\(count) downloads are in progress. \(gerund) will cancel them."
+		return make(title: title, message: message, style: .warning, buttons: [confirm, "Cancel"], destructiveFirst: true)
+	}
+
 	static func make(
 		title: String, message: String = "", style: Style = .informational,
 		buttons: [String] = ["OK"], destructiveFirst: Bool = false, accessoryView: NSView? = nil

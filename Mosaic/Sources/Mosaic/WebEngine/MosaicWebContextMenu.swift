@@ -126,7 +126,7 @@ extension MosaicWebViewDelegate {
 	func _webView(_: WKWebView, contextMenuDidCreateDownload download: WKDownload) {
 		let promptSaveAs = pendingContextMenuSaveAsUntil.map { ContinuousClock.now <= $0 } ?? false
 		pendingContextMenuSaveAsUntil = nil
-		downloadManager.attach(download, fromTabID: ownerTabID, isPrivate: isPrivate, promptForDestination: promptSaveAs, hostWindow: hostWindow())
+		attachDownload(download, promptForDestination: promptSaveAs)
 	}
 
 	private func customizeContextMenu(_ menu: NSMenu, hit: _WKHitTestResult?) {
@@ -391,7 +391,7 @@ extension MosaicWebViewDelegate {
 				Task { @MainActor [weak self] in
 					guard let self else { return }
 					let download = await self.webView.startDownload(using: URLRequest(url: url))
-					self.downloadManager.attach(download, fromTabID: self.ownerTabID, isPrivate: self.isPrivate, promptForDestination: true, hostWindow: self.hostWindow())
+					self.attachDownload(download, promptForDestination: true)
 				}
 			}
 		}

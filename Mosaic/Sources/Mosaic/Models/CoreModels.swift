@@ -680,6 +680,7 @@ struct DownloadItem: Equatable, Identifiable, Sendable {
 	var totalBytes: Int64 = -1
 	var status: DownloadStatus = .inProgress
 	var sourceTabID: UUID? = nil
+	var sourceProfileID: UUID? = nil
 	var isPrivate = false
 	var startedAt = Date()
 	var endedAt: Date?

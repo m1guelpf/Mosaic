@@ -7,7 +7,6 @@ import Dependencies
 @MainActor
 final class TabLifecycleManager {
 	private let pool: WebTabPool
-	private let downloadManager: DownloadManager
 	private let logger = Logger(subsystem: "build.miguel.Mosaic", category: "Lifecycle")
 
 	@Dependency(\.date.now) private var now
@@ -20,10 +19,10 @@ final class TabLifecycleManager {
 	var onAutoArchiveTick: (() -> Void)?
 
 	private var runtime: MosaicEngineRuntime { pool.runtime }
+	private var downloadManager: DownloadManager { pool.runtime.downloadManager }
 
-	init(pool: WebTabPool, downloadManager: DownloadManager = .shared) {
+	init(pool: WebTabPool) {
 		self.pool = pool
-		self.downloadManager = downloadManager
 	}
 
 	func start() {

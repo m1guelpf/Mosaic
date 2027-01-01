@@ -93,7 +93,6 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 
 	var openBlankInSameView = false
 	var forceDownloadOnNavigationCount = 0
-	var downloadManager: DownloadManager = .shared
 	var onOpenURLInNewTab: (@MainActor (URL, Bool) -> Void)?
 	var onCommitOrFail: (@MainActor @Sendable () -> Void)?
 	var onCloseRequested: (@MainActor () -> Void)?
@@ -699,12 +698,19 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		return .allow
 	}
 
+	func attachDownload(_ download: WKDownload, promptForDestination: Bool = false, silent: Bool = false) {
+		runtime.downloadManager.attach(
+			download, fromTabID: ownerTabID, fromProfileID: profileID, isPrivate: isPrivate,
+			promptForDestination: promptForDestination, hostWindow: hostWindow(), silent: silent
+		)
+	}
+
 	func webView(_: WKWebView, navigationAction _: WKNavigationAction, didBecome download: WKDownload) {
-		downloadManager.attach(download, fromTabID: ownerTabID, isPrivate: isPrivate, silent: isAgentTab || forceDownloadOnNavigationCount > 0)
+		attachDownload(download, silent: isAgentTab || forceDownloadOnNavigationCount > 0)
 	}
 
 	func webView(_: WKWebView, navigationResponse _: WKNavigationResponse, didBecome download: WKDownload) {
-		downloadManager.attach(download, fromTabID: ownerTabID, isPrivate: isPrivate, silent: isAgentTab || forceDownloadOnNavigationCount > 0)
+		attachDownload(download, silent: isAgentTab || forceDownloadOnNavigationCount > 0)
 	}
 
 	func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {

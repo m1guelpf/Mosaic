@@ -29,9 +29,8 @@ extension LiveSuite {
 				}
 				defer { server.stop() }
 
-				try await withWebView { webView, delegate, _ in
-					let downloads = DownloadManager(destinationDirectory: dlDir)
-					delegate.downloadManager = downloads
+				let downloads = DownloadManager(destinationDirectory: dlDir)
+				try await withWebView(downloadManager: downloads) { webView, delegate, _ in
 
 					let empty500 = server.url("/empty-500")
 					webView.loadNavigableURL(empty500)

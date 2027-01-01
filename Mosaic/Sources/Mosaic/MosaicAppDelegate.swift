@@ -15,6 +15,7 @@ final class AppSession {
 	let webNotificationManager: WebNotificationManager
 	let mcpController: MCPBridgeController
 	let updater: AppUpdater
+	let downloadManager: DownloadManager
 	let mainWindowController: MainWindowController
 	var privateWindows: [MainWindowController] = []
 
@@ -37,16 +38,17 @@ final class AppSession {
 		updateCheckTask != nil
 	}
 
-	init() {
-		let runtime = MosaicEngineRuntime()
+	init(downloadManager: DownloadManager = .shared) {
+		let runtime = MosaicEngineRuntime(downloadManager: downloadManager)
 		let store = BrowserStore()
 		let pool = WebTabPool(store: store, runtime: runtime)
 		let adblockManager = AdblockManager()
 		let extensionManager = ExtensionManager(
-			dataStoreProvider: { [runtime] in runtime.dataStore(for: $0, isPrivate: false) }
+			dataStoreProvider: { [runtime] in runtime.dataStore(for: $0, isPrivate: false) },
+			downloadManager: downloadManager
 		)
 		let webNotificationManager = WebNotificationManager(store: store)
-		let mcpController = MCPBridgeController(store: store)
+		let mcpController = MCPBridgeController(store: store, downloadManager: downloadManager)
 		let updater = AppUpdater()
 
 		runtime.extensionManager = extensionManager
@@ -65,6 +67,7 @@ final class AppSession {
 		self.webNotificationManager = webNotificationManager
 		self.mcpController = mcpController
 		self.updater = updater
+		self.downloadManager = downloadManager
 		self.mainWindowController = mainWindowController
 
 		store.onProfileDeleted = { [weak extensionManager, runtime] profileID in
@@ -177,7 +180,7 @@ final class AppSession {
 			guard let self else { return }
 			self.privateWindows.removeAll { $0 === closed }
 			if self.privateWindows.isEmpty {
-				DownloadManager.shared.clearPrivateDownloads()
+				self.downloadManager.clearPrivateDownloads()
 			}
 		}
 		privateWindows.append(controller)
@@ -244,9 +247,10 @@ final class AppSession {
 		mcpController.stop()
 		adblockManager.stop()
 		extensionManager.stop()
+		downloadManager.cancelActive()
 		allMainWindows.forEach { $0.stop() }
 		privateWindows.removeAll()
-		DownloadManager.shared.clearPrivateDownloads()
+		downloadManager.clearPrivateDownloads()
 	}
 }
 
@@ -430,16 +434,23 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 			.filter { !$0.canSkipBeforeUnloadCheck }
 	}
 
-	static func makeQuitConfirmationAlert() -> NSAlert {
-		NSAlert.make(
+	func confirmTermination(
+		activeDownloadCount: Int,
+		isRestartingForUpdate: Bool,
+		hasVisibleWindows: Bool,
+		runAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
+	) -> Bool {
+		if activeDownloadCount > 0 {
+			let alert = NSAlert.downloadInterrupt(count: activeDownloadCount, action: isRestartingForUpdate ? .restart : .quit)
+			return runAlert(alert) == .alertFirstButtonReturn
+		}
+		guard warnBeforeQuitting, !isRestartingForUpdate, hasVisibleWindows else { return true }
+		let alert = NSAlert.make(
 			title: "Are you sure you want to quit Mosaic?",
 			style: .warning,
 			buttons: ["Quit", "Quit, and don't ask again", "Cancel"]
 		)
-	}
-
-	func handleQuitConfirmationResponse(_ response: NSApplication.ModalResponse) -> Bool {
-		switch response {
+		switch runAlert(alert) {
 			case .alertFirstButtonReturn:
 				return true
 			case .alertSecondButtonReturn:
@@ -453,16 +464,21 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 	public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
 		guard let session else { return .terminateNow }
 		guard !isConfirmingTermination else { return .terminateLater }
-		if warnBeforeQuitting, !session.updater.isRestartingForUpdate, session.mainWindowController.hasVisibleWindows || !session.privateWindows.isEmpty {
-			if !handleQuitConfirmationResponse(Self.makeQuitConfirmationAlert().runModal()) {
-				return .terminateCancel
-			}
+		let hasVisibleWindows = session.mainWindowController.hasVisibleWindows || !session.privateWindows.isEmpty
+		let isRestartingForUpdate = session.updater.isRestartingForUpdate
+		if !confirmTermination(
+			activeDownloadCount: session.downloadManager.activeDownloadCount(),
+			isRestartingForUpdate: isRestartingForUpdate,
+			hasVisibleWindows: hasVisibleWindows
+		) {
+			session.updater.cancelRestartForUpdate()
+			return .terminateCancel
 		}
 		let delegates = liveDelegatesForTermination(in: session)
 		let needsTabFlush = session.pool.liveTabCount > 0
 		let needsProcessShutdown = session.extensionManager.nativeMessaging.hasPendingProcesses
-		let isRestartingForUpdate = session.updater.isRestartingForUpdate
-		guard !delegates.isEmpty || needsTabFlush || needsProcessShutdown || isRestartingForUpdate else {
+		let needsDownloadCancel = session.downloadManager.hasPendingTransfers
+		guard !delegates.isEmpty || needsTabFlush || needsProcessShutdown || needsDownloadCancel || isRestartingForUpdate else {
 			stopSession(session)
 			PerformanceMonitor.shared.stop()
 			session.updater.installStagedUpdateOnQuitIfNeeded()
@@ -480,18 +496,13 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 				let liveCount = session.allMainWindows.reduce(0) { $0 + $1.pool.liveTabCount }
 				defer { PerformanceMonitor.shared.stop() }
 				await PerformanceMonitor.shared.measure("quit.teardown") {
+					let cancelDownloads = Task.immediate {
+						await session.downloadManager.cancelAllActive(timeout: .milliseconds(400))
+					}
 					self?.stopSession(session)
-					async let flushTabs: Void = {
-						if needsTabFlush {
-							await session.pool.flushAllStates()
-						}
-					}()
-					async let reapProcesses: Void = {
-						if needsProcessShutdown {
-							await session.extensionManager.nativeMessaging.shutdownAndWait(timeout: .milliseconds(400))
-						}
-					}()
-					_ = await (flushTabs, reapProcesses)
+					async let flushTabs: Void = session.pool.flushAllStates()
+					async let reapProcesses: Void = session.extensionManager.nativeMessaging.shutdownAndWait(timeout: .milliseconds(400))
+					_ = await (flushTabs, reapProcesses, cancelDownloads.value)
 				} fields: { _ in
 					["live_tabs": liveCount, "native_procs": needsProcessShutdown]
 				}
@@ -515,7 +526,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 			case .newMosaicLite: session.mainWindowController.openMosaicLite(url: nil)
 			case .newPrivateWindow: session.openPrivateWindow(referenceFrame: (keyMainWindowController ?? session.mainWindowController).window?.frame)
 			case .showMainWindow: session.mainWindowController.present()
-			case .showDownloads: DownloadManager.shared.showDefaultFolder()
+			case .showDownloads: session.downloadManager.showDefaultFolder()
 			case .toggleStayOnTop:
 				if let win = NSApp.keyWindow {
 					win.level = win.level == .floating ? .normal : .floating

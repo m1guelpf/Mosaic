@@ -152,10 +152,12 @@ func withWebView<T>(
 	profileID: UUID = UUID(),
 	isPrivate: Bool = true,
 	store: BrowserStore? = nil,
-	runtime: MosaicEngineRuntime = MosaicEngineRuntime(),
+	runtime: MosaicEngineRuntime? = nil,
+	downloadManager: DownloadManager = .shared,
 	mounted: Bool = false,
 	_ body: @MainActor (MosaicWebView, MosaicWebViewDelegate, NSView?) async throws -> T
 ) async throws -> T {
+	let runtime = runtime ?? MosaicEngineRuntime(downloadManager: downloadManager)
 	let webView = runtime.makeWebView(profileID: profileID, isPrivate: isPrivate)
 	let delegate = MosaicWebViewDelegate(webView: webView, profileID: profileID, isPrivate: isPrivate, store: store, runtime: runtime)
 	defer { delegate.detach(closing: true) }
@@ -177,10 +179,12 @@ func withWebView<T>(
 @MainActor
 func withMainWindow<T>(
 	store: BrowserStore = BrowserStore(),
-	runtime: MosaicEngineRuntime = MosaicEngineRuntime(),
+	runtime: MosaicEngineRuntime? = nil,
+	downloadManager: DownloadManager = .shared,
 	_ body: @MainActor (MainWindowController, WebTabPool, NSWindow) async throws -> T
 ) async throws -> T {
 	try await withTempDirectory("mosaic-win") { tempDir in
+		let runtime = runtime ?? MosaicEngineRuntime(downloadManager: downloadManager)
 		let pool = WebTabPool(store: store, runtime: runtime, persistence: TabStatePersistence(directoryURL: tempDir.appending(path: "state")))
 		let adblock = AdblockManager(
 			ruleStore: WKContentRuleListStore(url: tempDir.appending(path: "rules")),

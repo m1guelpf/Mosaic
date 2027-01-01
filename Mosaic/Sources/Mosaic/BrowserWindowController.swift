@@ -29,6 +29,7 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 	private var _commandPalette: CommandPaletteController?
 	private(set) var toastView: ToastView?
 	private var trafficLightAppearance: NSAppearance?
+	private(set) var isConfirmingClose = false
 
 	var commandPalette: CommandPaletteController {
 		if let existing = _commandPalette {
@@ -95,11 +96,19 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 		[]
 	}
 
-	func windowShouldClose(_ sender: NSWindow) -> Bool {
+	func makeCloseConfirmation(for _: NSWindow) -> (@MainActor () async -> Bool)? {
 		let delegates = closeConfirmationDelegates.filter { !$0.canSkipBeforeUnloadCheck }
-		guard !delegates.isEmpty else { return true }
-		Task { @MainActor [weak sender] in
-			guard let sender, await MosaicWebViewDelegate.confirmAllUnload(of: delegates) else { return }
+		guard !delegates.isEmpty else { return nil }
+		return { await MosaicWebViewDelegate.confirmAllUnload(of: delegates) }
+	}
+
+	func windowShouldClose(_ sender: NSWindow) -> Bool {
+		guard !isConfirmingClose else { return false }
+		guard let confirm = makeCloseConfirmation(for: sender) else { return true }
+		isConfirmingClose = true
+		Task { @MainActor [weak self, weak sender] in
+			defer { self?.isConfirmingClose = false }
+			guard let sender, await confirm(), self != nil else { return }
 			sender.close()
 		}
 		return false

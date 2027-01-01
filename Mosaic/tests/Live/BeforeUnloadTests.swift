@@ -302,7 +302,7 @@ extension LiveSuite {
 			try await loadAndActivate(popup.webView, html: Self.armedHTML)
 
 			#expect(popup.windowShouldClose(window) == false)
-			#expect(await eventually { probe.count == 1 })
+			#expect(await eventually { probe.count == 1 && !popup.isConfirmingClose })
 			#expect(window.isVisible)
 
 			probe.allow = true
